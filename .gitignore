@@ -1,0 +1,17 @@
+# Binaries
+/bin/
+
+# Local environment files
+.env
+.env.local
+*.local
+
+# Go build artefacts
+*.test
+*.out
+coverage.txt
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/

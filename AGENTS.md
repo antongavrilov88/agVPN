@@ -1,0 +1,259 @@
+# agVPN — Agent Briefing
+
+Read this first. It's the fastest way to come up to speed on what we're building, how the code is organised, and what the next agent should and shouldn't do.
+
+---
+
+## 1. What this is
+
+A production VPN service sold to retail users through a Telegram bot. The bot is the **only** user-facing surface — no web frontend, no mobile app. Payment runs through Stripe (cards) and BTCPay (crypto). Actual VPN provisioning sits behind [Marzban](https://github.com/Gozargah/Marzban), an X-Ray panel we talk to over its HTTP API.
+
+The architecture follows Kleppmann's *Designing Data-Intensive Applications* principles: a single Go monolith broken into clearly bounded contexts, with a relational system of record (PostgreSQL) and Redis used only for transient state (cache, rate-limit, idempotency keys). External systems (Marzban, Stripe, BTCPay) are treated as untrusted edges — every interaction is logged, every write is reconciled.
+
+---
+
+## 2. Tech stack (fixed — do not swap without discussion)
+
+| Layer            | Choice                                  |
+|------------------|------------------------------------------|
+| Language         | Go 1.22                                  |
+| Datastore        | PostgreSQL 16                            |
+| Cache / queue    | Redis 7                                  |
+| HTTP             | stdlib `net/http`                        |
+| Postgres driver  | `github.com/jackc/pgx/v5` (+ `pgxpool`)  |
+| Redis driver     | `github.com/redis/go-redis/v9`           |
+| Config           | `github.com/ilyakaznacheev/cleanenv`     |
+| Logging          | `github.com/rs/zerolog`                  |
+| Migrations       | `golang-migrate` (CLI, not a Go dep)     |
+| Lint             | `golangci-lint`                          |
+| VPN backend      | Marzban (`gozargah/marzban`, HTTP API)   |
+| Payments         | Stripe + BTCPay                          |
+| Frontend         | Telegram bot (single channel)            |
+
+---
+
+## 3. Repo layout
+
+```
+cmd/
+  bot/      Telegram bot service entrypoint
+  worker/   Background worker entrypoint (cron-like jobs, queues)
+  admin/    Admin HTTP service entrypoint
+internal/
+  domain/      Shared value types and status enums (mirrors DB CHECK constraints)
+  identity/    User lifecycle, Telegram ↔ internal-UUID mapping
+  billing/     Subscriptions, plans, Stripe + BTCPay integrations
+  promotions/  Promo codes, referrals, referral rewards
+  transport/   HTTP edge: webhooks (Stripe, BTCPay), health, admin API
+  bot/         Telegram bot front-end (commands, menus, conversational flows)
+  worker/      Background jobs (expiry sweeps, node health checks, reward materialisation)
+  store/       Persistence layer: pgxpool, redis.Client, transactional helpers
+pkg/
+  config/      cleanenv-backed config loader (MustLoad, fails fast)
+  logger/      zerolog wrapper (JSON in prod, console in dev)
+migrations/    golang-migrate SQL pairs
+deploy/        docker-compose for local stack (postgres, redis, marzban)
+.github/workflows/  CI (vet, golangci-lint, race tests)
+```
+
+**Boundaries to respect**:
+- `internal/*` is the project; `pkg/*` is reusable infrastructure with no project-specific knowledge.
+- Domain packages (`identity`, `billing`, `promotions`) must not import each other directly. They coordinate through interfaces or through `transport`/`bot`/`worker`.
+- Only `internal/store` touches pgx and go-redis. Everything else takes repository interfaces.
+- `internal/domain` is the home for status enums and other types shared across multiple bounded contexts. Don't put logic here — types and constants only.
+
+---
+
+## 4. Domain model (initial schema — migration 001)
+
+| Table              | Purpose                                                                                   |
+|--------------------|-------------------------------------------------------------------------------------------|
+| `users`            | Internal user record keyed by UUID, mapped to a Telegram ID. Soft-deletable.              |
+| `subscriptions`    | One row per paid period. `status` ∈ active/expired/cancelled, `payment_provider` ∈ stripe/btcpay/promo. |
+| `promo_codes`      | Unique code + discount type (`trial_days` or `credit_days`) + cap (`max_uses`, `expires_at`). May be user-generated (referral codes). |
+| `referrals`        | Edge from referrer → referee, attached to the promo code that mediated it. `converted_at` = first paid subscription. |
+| `referral_rewards` | Credit-day grants given to a referrer. `trigger_type` ∈ milestone/recurring.              |
+| `vpn_nodes`        | A Marzban panel instance. Health is polled; `health_status` ∈ healthy/degraded/down.      |
+| `vpn_accounts`     | A user's account on a specific node. Holds the Marzban username and subscription URL.     |
+
+All status enums are also defined as Go constants in `internal/domain/status.go`. **The DB CHECK constraints and the Go constants must move together** — change one, change the other in the same PR. All timestamps are `TIMESTAMPTZ`. UUIDs come from `uuid_generate_v4()`.
+
+Index inventory (already in migration 001): `users.telegram_id`, `subscriptions.user_id`, `subscriptions.status`, `promo_codes.code`, `referrals.referrer_user_id`, `referrals.referee_user_id`, `referral_rewards.user_id`, `vpn_accounts.user_id`.
+
+---
+
+## 5. Coding conventions (enforced)
+
+1. **Every file has a package comment.** No exceptions.
+2. **No magic strings for enum-like values.** Use the typed constants in `internal/domain`.
+3. **Config fails fast.** `config.MustLoad()` panics on missing required env vars — never log-and-continue.
+4. **All SQL is parameterised.** No `fmt.Sprintf` into queries. Ever.
+5. **Migrations are idempotent.** `CREATE … IF NOT EXISTS`, `DROP … IF EXISTS`. Re-running a migration must be a no-op.
+6. **Wrap errors with `fmt.Errorf("layer: action: %w", err)`.** The "layer" prefix names the package (e.g. `store: ping postgres`).
+7. **Domain packages depend on the store via interfaces, not concrete types.** Concrete pgx code lives only in `internal/store`.
+8. **No comments that restate code.** Comments explain *why* — invariants, surprises, links to specs. Identifier names carry the *what*.
+
+Anti-patterns to avoid in this codebase:
+- Reaching into another bounded context's tables directly. Use the owning package's API.
+- Storing money as `float`. When prices land, use minor units (`int64` cents/sats) or `pgtype.Numeric`.
+- Treating Marzban/Stripe/BTCPay calls as infallible. Every external call needs a timeout and a retry/idempotency story.
+
+---
+
+## 6. Local development
+
+```bash
+cp .env.example .env       # fill in TELEGRAM_BOT_TOKEN, Stripe keys, BTCPay creds
+make dev                   # postgres + redis + marzban via docker compose
+make migrate-up            # apply migrations against $DATABASE_URL
+make build                 # build cmd/bot, cmd/worker, cmd/admin into ./bin
+make test                  # go test ./... (race detector on in CI)
+make lint                  # golangci-lint
+make stop                  # tear the local stack down
+```
+
+Required tools on the developer's machine:
+- Go 1.22+
+- Docker + Docker Compose v2 (`docker compose`, not `docker-compose`)
+- [`golang-migrate`](https://github.com/golang-migrate/migrate) CLI (`brew install golang-migrate`)
+- `golangci-lint` (`brew install golangci-lint`)
+
+Service ports on `localhost`: Postgres 5432, Redis 6379, Marzban 8000.
+
+`.env` is git-ignored. `.env.example` is the source of truth for which variables exist.
+
+---
+
+## 7. Configuration contract
+
+`pkg/config/config.go` is the single source of truth for environment variables. The top-level struct has these sections:
+
+- `Server` — `SERVER_HOST`, `SERVER_PORT`
+- `Database` — `DATABASE_URL` (required), `DATABASE_MAX_CONNS`, `DATABASE_IDLE_CONNS`, `DATABASE_MAX_LIFETIME`
+- `Redis` — `REDIS_ADDR` (required), `REDIS_PASSWORD`, `REDIS_DB`
+- `Telegram` — `TELEGRAM_BOT_TOKEN` (required)
+- `Marzban` — `MARZBAN_BASE_URL`, `MARZBAN_USERNAME`, `MARZBAN_PASSWORD` (all required; OAuth2 password flow — client exchanges these for a JWT per node)
+- `Stripe` — `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` (both required)
+- `BTCPay` — `BTCPAY_URL`, `BTCPAY_API_KEY`, `BTCPAY_STORE_ID` (all required)
+
+Plus `APP_ENV` (defaults to `development`; set to `production` to switch zerolog to JSON output).
+
+When you add a new env var: update the struct, update `.env.example`, and add the variable to the `docker-compose.yml` `env_file` block if a containerised service needs it.
+
+---
+
+## 8. Where we are / where we're going
+
+**Step 1 — DONE.** Scaffold + infrastructure foundation. Three buildable binaries with graceful shutdown skeletons, full schema migration, docker-compose stack, CI pipeline, typed domain constants.
+
+**Step 2 — DONE.** Domain models and repository layer.
+- `internal/domain/models.go` — 7 structs aligned to schema (with `db` tags for pgx scan), plus `Subscription.IsActive()` and `PromoCode.IsUsable()` helpers.
+- `internal/domain/errors.go` — 7 sentinel errors (`ErrNotFound`, `ErrAlreadyExists`, `ErrPromoExpired`, `ErrPromoExhausted`, `ErrPromoInvalid`, `ErrVersionConflict`, `ErrNoActiveNode`).
+- `internal/domain/repository.go` — 7 repository interfaces; concrete types live only in `internal/store`.
+- `internal/store/*_repo.go` — 7 pgx-backed implementations, all using `pgx.RowToAddrOfStructByName` with `db` tags, unique-violation translation, parameterised SQL.
+- `internal/store/cache.go` — `UserCache` (Redis look-aside, never authoritative; 5-minute default TTL).
+- `internal/domain/mocks/*` — 7 hand-written test doubles with `<Method>Fn` function fields and compile-time interface assertions.
+- `migrations/002_add_subscription_version.sql` — adds `version INT NOT NULL DEFAULT 0` for the optimistic lock.
+- Integration tests via testcontainers-go (`internal/store/*_test.go`) — every repo exercised against a real Postgres 16-alpine container; tests skip cleanly if Docker is absent. Three critical tests cover create/get, the optimistic-lock race (concurrent UpdateStatus → exactly one success + one `ErrVersionConflict`), and atomic promo-code redemption exhaustion.
+
+**Key invariants introduced in Step 2 — preserve these going forward:**
+- `Subscription.UpdateStatus` is the *only* way to mutate subscription state; it requires the expected `version` and returns `ErrVersionConflict` on mismatch. Don't add a status setter that bypasses it.
+- `PromoCodeRepository.AtomicIncrement` validates `max_uses` and `expires_at` inside the same UPDATE — callers must not pre-check and then increment; that reintroduces a redemption race.
+- The `UserCache` is look-aside and lossy. Repositories are the source of truth; writers must call `InvalidateUser` after any user mutation.
+- Domain status enums and DB CHECK constraints move together. Adding a new `SubscriptionStatus` value requires a migration that widens the CHECK.
+- Nullable text columns (`users.username`, `subscriptions.payment_ref`) are projected via `COALESCE(..., '')` in SELECTs so the Go `string` scan targets never receive NULL. New nullable text columns should follow the same pattern.
+
+**Step 3 — DONE.** Marzban Anti-Corruption Layer.
+- `internal/domain/transport.go` — `TransportClient` interface + `CreateUserRequest` value type. **The interface lives in the domain on purpose**: domain depends on it, `internal/transport` implements it. Domain stays panel-agnostic — the word "Marzban" doesn't appear in `internal/domain/` at all.
+- `internal/transport/marzban_types.go` — unexported request/response structs that mirror Marzban's JSON shapes (`marzbanUserCreateRequest`, `marzbanUserUpdateRequest`, `marzbanUserResponse`, `marzbanTokenResponse`, `marzbanCoreResponse`, `marzbanErrorResponse`). Plus `defaultCreateBody()` builder that hard-codes the VLESS Reality wiring; rename the inbound name there if the operator's Marzban panel uses a different tag.
+- `internal/transport/marzban_client.go` — `MarzbanClient` with per-node `tokenCache map[string]string` guarded by `sync.RWMutex`. Constructor signature is `NewMarzbanClient(cfg config.MarzbanConfig, logger zerolog.Logger) domain.TransportClient`. The `do()` helper has signature `do(ctx, nodeURL, method, path string, body any, target any) error` and implements the 401-retry-once contract.
+- `internal/domain/mocks/transport_client.go` — strict mock (panics on un-set `Fn`), compile-time interface assertion. Different policy than the repo mocks deliberately — see "Step 3 — Key design notes" below.
+- `internal/transport/marzban_client_test.go` — 12 tests covering the spec's 5 required cases plus extras (success, single-401 retry, double-401 fail, ping up/down/engine-not-started, delete 404 → `ErrNotFound`, zero-time → `expire: 0`, future time → unix, traffic counters, enable/disable status, per-node token isolation).
+- `pkg/config/config.go` — `MarzbanConfig.Token` removed; `MarzbanConfig.Username` + `MarzbanConfig.Password` added (OAuth2 password flow). `.env.example` updated accordingly.
+
+**Step 3 — Key design notes (preserve these going forward):**
+- **The 401-retry budget is exactly 1.** `do()` calls `authenticate()` once proactively when the cache misses, executes the request, and if it returns 401 re-authenticates + retries exactly once. A second 401 falls through to `decodeResponse` as `"unauthorized after retry"`. Don't add backoff or wider retry loops here — the health checker decides node fate, not the client.
+- **Request body is marshalled to bytes once, reused across attempts.** Forgetting this means the retry reads from a drained `io.Reader` and sends an empty body. The `payload []byte` variable in `do()` is the contract — keep it that way.
+- **Per-node token cache, not per-client.** Different `VPNNode` rows = different Marzban panels = different tokens. Credentials (username/password) are shared across the panel cluster, but JWTs aren't. Keying the map by `nodeURL` is what makes a single `*MarzbanClient` instance correct for a fleet.
+- **Pointer trick for nullable update fields.** `marzbanUserUpdateRequest.Expire` is `*int64` (not `int64`) with `omitempty` so that nil → "leave alone" and pointer-to-0 → "set unlimited". Value-typed `int64` with `omitempty` would silently drop a meaningful zero.
+- **Ping does NOT map non-2xx to `ErrNotFound`.** `ErrNotFound` is for missing entities (users, nodes by id). A 500 from `/api/core` is a "node is unhealthy" signal; the worker's health checker is responsible for translating that to `HealthStatusDown` and writing it via `VPNNodeRepository.UpdateHealth`.
+- **The TransportClient mock is strict (panic-on-nil).** Unlike the Step 2 repo mocks, an un-set `Fn` panics with a descriptive message naming the method. Outbound side-effects on Marzban are too consequential to silently no-op.
+- **Tests use an in-process `http.RoundTripper`, not `httptest.NewServer`.** Tests dispatch into a `*http.ServeMux` via a `roundTripperFunc` swapped into the client's `httpClient.Transport`. No TCP, deterministic timing, runs even in sandboxes that forbid localhost networking. The trade-off: we don't exercise the actual HTTP transport layer (timeouts, connection pooling) — but that's `net/http`'s problem, not ours.
+
+**Step 4 — DONE.** Application service layer.
+- `internal/domain/transactor.go` — `Transactor` port (`WithTx(ctx, fn)`). Lives in domain so business code never imports pgx.
+- `internal/store/transactor.go` — `PgxTransactor` + `ContextWithTx` / `TxFromContext` plumbing. Every repo now has a tiny `q(ctx) querier` helper: if a tx is on the context use it, otherwise the pool. The `querier` interface is the structural glue both `*pgxpool.Pool` and `pgx.Tx` already satisfy (`Query` / `QueryRow` / `Exec`).
+- Two new repository methods added in this step — not refactors of existing signatures:
+  - `SubscriptionRepository.ExtendEndsAt(ctx, id, newEndsAt, version)` — mirrors `UpdateStatus`'s optimistic-lock contract, used for renewal-on-payment.
+  - `ReferralRepository.ListReferrers(ctx)` — distinct referrers with converted referrals, drives the monthly recurring drip.
+- `internal/identity/service.go` — `UserService` with `RegisterOrGet` (tx-wrapped user+referral create) and cache-aside `GetByTelegramID`. Cache writes happen AFTER the tx commits (Redis is a side-channel; coupling it to the tx would hold DB locks across network I/O and can't be rolled back anyway).
+- `internal/promotions/service.go` — `PromoService` with `RedeemCode` (GetByCode → IsUsable pre-check for error specificity → `AtomicIncrement` for the race-safe claim) and idempotent `GenerateUserCode` (deterministic code from `(UUID-prefix, sanitised-username-uppercase)`, recover via `GetByCode` on `ErrAlreadyExists`).
+- `internal/promotions/referral_service.go` — `ReferralService` with delta-based `ProcessMilestone` (idempotent: diffs `MilestoneRules`'s cumulative target against `SumGrantedDaysByUserID`) and `ProcessRecurring` (fan-out over `ListReferrers`).
+- `internal/transport/provisioning.go` — `ProvisioningService`. THE single bridge between `TransportClient` and the store layer. Partial-success on `ProvisionUser` (one bad node doesn't deny service), best-effort on `DeprovisionUser`/`ExtendUser` (DB-side state stays authoritative).
+- `internal/billing/plans.go` — plan ID constants (`Plan1Month`/`3`/`6`/`12`) + `PlanDuration(planID)`. Adding a plan = one const + one map row.
+- `internal/billing/service.go` — `SubscriptionService` with `CreateFromPromo`, `CreateFromPayment` (extends active sub via `ExtendEndsAt` under optimistic-lock retry, otherwise creates fresh; marks pending referral converted + fires milestone), `Expire`, `GetActive`. The milestone trigger is held as a `MilestoneProcessor` interface, not a concrete `*promotions.ReferralService` — that breaks an otherwise circular `billing ↔ promotions` import.
+- `internal/promotions/milestones.go` — `MilestoneRules` table + `RecurringMonthlyDaysPerReferral` constant. No magic numbers anywhere in service code.
+- `internal/domain/mocks/transactor.go` — `Transactor` mock with a passthrough default (`WithTxFn` nil → run `fn(ctx)` directly). Service tests can ignore the transactor entirely until they want to assert on rollback semantics.
+- Tests use `github.com/alicebob/miniredis/v2` (new test-only dep) where a real `*store.UserCache` is needed. No testcontainers, no Docker — pure unit tests, fast.
+- `cmd/bot/main.go` + `cmd/worker/main.go` — manual DI of the full service graph; worker uses `nil` for `MilestoneProcessor` because it doesn't process payments.
+- `pkg/logger/logger.go` — gained `Zerolog()` accessor so service constructors (which take raw `zerolog.Logger`, matching `marzban_client`'s pattern) can be wired from the `*logger.Logger` wrapper used in cmd.
+
+**Step 4 — Key design notes (preserve these going forward):**
+- **The transactor is "tx in context", not a passed-around handle.** `Transactor.WithTx(ctx, fn)` stashes the `pgx.Tx` on the ctx via `ContextWithTx`; repos check `TxFromContext(ctx)` and route through the tx if one is present. fn MUST use the ctx it receives — passing a sibling ctx silently runs the queries outside the transaction.
+- **Repo signatures did not change** when the transactor landed. Every repo grew exactly one helper (`q(ctx) querier`) and a body-level `r.pool.X` → `r.q(ctx).X` substitution. New code should keep this discipline: never branch on tx-vs-pool at the call site, always go through `q(ctx)`.
+- **ProvisioningService is the only type with both `domain.VPNNodeRepository` and `domain.TransportClient`.** No other service should combine these two — that's how we keep the transport blast radius local. If a flow needs both, route it through `ProvisioningService`.
+- **`billing.SubscriptionService.CreateFromPayment` fires `MilestoneProcessor` ONLY on the conversion flip** (`ref.ConvertedAt == nil` → just marked). The promo path (`CreateFromPromo`) deliberately does NOT trigger the referral milestone — promo trials are not "paid" for the program. If we later want trial subs to count, change the rule here, not in `ReferralService`.
+- **Optimistic-lock retry budget is exactly 3 (`maxOptimisticRetries` in billing).** Sized for the realistic worst case of two concurrent writers; raising it would mask pathological contention rather than fix it. There is a sanity test (`TestRetryBudgetIsAtLeastThree`) that fails loudly if someone drops it.
+- **`ProcessMilestone` is delta-based and idempotent by construction.** It diffs `highestUnlockedDays(converted)` against `SumGrantedDaysByUserID` — re-running with no new conversions inserts nothing. New tiers go in `MilestoneRules` (sorted by `Count` ascending); no service code changes.
+- **`PromoService.GenerateUserCode` is idempotent via create-then-recover** (Create → on `ErrAlreadyExists` → `GetByCode`). Avoids the SELECT-then-INSERT race a "check first" approach would carry, AND keeps `PromoCodeRepository` minimal (no `GetByCreatedByUserID` needed). New idempotent-create flows should adopt the same pattern.
+- **Plan ID constants live in `internal/billing/plans.go`** (`Plan1Month`/`3`/`6`/`12`). Don't inline plan strings in service code. `PlanDuration` errors on unknown IDs — that's the validation seam at the payment-intake boundary.
+- **Services accept `zerolog.Logger` directly, not `*logger.Logger`.** Matches `marzban_client`'s pattern. The cmd layer pulls the underlying zerolog via `log.Zerolog()` once at startup.
+
+**Step 5 — DONE.** Telegram bot (`gopkg.in/telebot.v3`).
+- `internal/bot/state.go` — `StateStore` over `*redis.Client`. Keys are `bot:state:{chatID}` with a **10-minute TTL**; `Get` returns `&ConversationState{Key: StateIdle}` on a miss (handlers never see `ErrNotFound` from this layer); `Reset` is idempotent. FSM keys: `idle`, `awaiting_promo_code`, `awaiting_plan_select`, `awaiting_pay_method`.
+- `internal/bot/middleware.go` — three middlewares:
+  - **`RecoverPanic`** wraps everything, logs `debug.Stack()` at Error level, sends `PanicMessage`, returns nil. Never re-panics.
+  - **`RateLimit`** keys on `bot:rl:{chatID}`, `INCR`+`EXPIRE` (only on first hit), default 20/minute. **Fail-open on Redis errors** — rate limiting is not a security boundary; a Redis outage shouldn't take the bot down.
+  - **`AutoRegister`** resolves Telegram sender → `*domain.User` and stashes it on `c.Set("user", user)`. Channel posts (`c.Sender() == nil`) pass through unchanged.
+- `internal/bot/handlers.go` — one method per route + `HandleMenuCallback` / `HandlePlanCallback` / `HandlePayMethodCallback` dispatchers; `handlePromoCodeInput` ALWAYS resets state in a `defer` so a bad code can't pin a user in `StateAwaitingPromoCode`.
+- `internal/bot/keyboards.go` — every `*telebot.ReplyMarkup` constructor; handlers never build markup inline. The plan keyboard reads `billing.PlanPriceCents` for labels so adding a plan stays a one-file edit in `billing/plans.go`.
+- `internal/bot/messages.go` — every user-facing string; handler files contain ZERO string literals. HTML parse mode is project-wide; user-supplied substrings are HTML-escaped via the local `escapeHTML` helper (the formatters in this file only consume internal data and therefore don't escape).
+- `internal/bot/bot.go` — telebot setup. Global middleware via `b.Use(RecoverPanic, RateLimit)`; per-route `AutoRegister` is applied to every handler EXCEPT `/start` (see referral note below). Callback routing uses three dispatchers keyed on `"\f<unique>"` (one per `unique` prefix: `menu`, `plan`, `pay`).
+- `internal/billing/plans.go` — added `PlanPriceCents` (int64 cents) + `FormatUSD`. Money stays int64 cents project-wide; `PlanPriceCents` is the catalogue.
+- `internal/promotions/referral_service.go` — added `GetStats(ctx, userID) (refs int, days int, err error)` for the bot's `/referral` screen.
+- `pkg/config/config.go` — `TelegramConfig` gained `UseWebhook` / `WebhookURL` / `WebhookPort` (default 8443). `MustLoad` panics on boot when `UseWebhook=true && WebhookURL==""` — fail-fast, not at the first incoming update.
+- `.env.example` + `deploy/docker-compose.yml` — three new env vars documented; compose stanza adds an explanatory comment for the (still host-run) bot binary.
+- `cmd/bot/main.go` — replaced the placeholder `<-ctx.Done()` with the wiring: build `StateStore`, build `Handlers`, build `Bot`, `go botSvc.Start()`, wait for signal, `botSvc.Stop()`.
+
+**Step 5 — Key design notes (preserve these going forward):**
+- **`/start` does NOT carry `AutoRegister`.** telebot v3's `b.Handle(endpoint, h, m...)` only APPENDS middleware to the global `b.Use(...)` chain — there is no opt-out. So instead of registering `AutoRegister` globally, it's attached as a per-route middleware on every handler except `/start`. `/start` owns its own `userSvc.RegisterOrGet` so it can bind the referral code on first contact. If you ever add a new route, remember to pass `autoReg` to `b.Handle` for it — forgetting will leave handlers nil-derefing on `c.Get("user")`.
+- **Middleware chain order: `RecoverPanic → RateLimit → AutoRegister`.** Panic recovery wraps everything so a downstream middleware crash still surfaces as a polite apology, not a goroutine exit. RateLimit precedes AutoRegister so a flooder cannot exhaust the user-creation path (which writes to Postgres + Redis); INCR+EXPIRE is bounded, RegisterOrGet is not.
+- **Telebot v3 middleware aborts by returning `nil` WITHOUT calling `next(c)`.** There is no `StopReplyingTo` or similar helper — the v2 API the original Step 5 draft referenced no longer exists.
+- **Telebot callback routing uses `"\f<unique>"` endpoints.** `m.Data(text, unique, data...)` produces a `Btn` whose `Unique` is what telebot dispatches on; the per-button `Data` is read off `c.Callback().Data`. One handler per `unique` prefix scales to N buttons without N handler registrations — the bot uses three (`menu`, `plan`, `pay`).
+- **State is reset in a `defer`** at the top of `handlePromoCodeInput`. Putting it on the happy path only would strand a user in `StateAwaitingPromoCode` after an invalid code, blocking every command until the 10-minute TTL.
+- **Webhook vs polling is config-driven.** `TELEGRAM_USE_WEBHOOK=false` → `telebot.LongPoller{Timeout: 10s}`. `=true` → `telebot.Webhook{Listen: ":<port>", Endpoint: &WebhookEndpoint{PublicURL: cfg.WebhookURL}}`. `MustLoad` refuses `UseWebhook=true && WebhookURL==""` — fail at boot, not at the first update.
+- **`PaymentLinkPlaceholder` is an intentional Step 6 stub.** The message text includes the literal phrase `"Step 6 stub: payment integration coming soon"` so neither users nor operators mistake it for a real payment link. `TestPaymentLinkPlaceholder_AnnouncesStub` pins that marker — removing it without removing the stub will fail tests. The real payment URL replaces this in Step 6.
+- **Money is int64 cents, full stop.** `PlanPriceCents` is the catalogue, `FormatUSD` is the renderer, and the plan keyboard reads `PlanPriceCents` directly so labels never drift from the source of truth. No `float64` for prices anywhere.
+- **The `fakeContext` test double embeds `telebot.Context` as a nil field.** Any method we haven't overridden nil-panics with the method name in the stack — same loud-failure policy as `TransportClientMock`. Tests that need `c.Bot().Me.Username` build a real `*telebot.Bot` via `telebot.NewBot(Settings{Offline: true})` and set `Me` manually; no network, no token, no Telegram API.
+
+**Not yet built** (likely the order of upcoming steps):
+1. Worker jobs — expiry sweeper (`ListExpiring` → `SubscriptionService.Expire`), health checker (`TransportClient.Ping` → `VPNNodeRepository.UpdateHealth`), monthly recurring drip (`ReferralService.ProcessRecurring`).
+2. Payment integration (Step 6) — Stripe + BTCPay payment session creation; replace `PaymentLinkPlaceholder` with the real URL. Webhook handlers feed `SubscriptionService.CreateFromPayment`. Idempotency via Redis event-ID dedup.
+3. Admin API — operator endpoints behind auth.
+4. Observability — metrics (Prometheus), tracing, structured logs at the edges.
+
+When picking up a new task, read this file plus the relevant `internal/<bounded-context>/doc.go`, then look at the latest migration to understand the current schema state.
+
+---
+
+## 9. Gotchas already known
+
+- **`go mod tidy` will strip pgx and go-redis** if nothing in `internal/store` imports them. The scaffold already wires `NewPostgresPool` and `NewRedisClient` to keep them alive — don't delete those without replacing them.
+- **Marzban's API token expires.** Handled by `internal/transport/marzban_client.go` via the 401-retry-once pattern (re-authenticate on first 401, retry the original request once). Don't add proactive token refresh or wider retry loops without a strong reason — this codebase deliberately prefers the simpler lazy refresh.
+- **Telegram bot tokens are bearer credentials.** Never log them, even at debug level. zerolog redaction is the responsibility of the caller — there is no automatic scrubbing.
+- **Stripe and BTCPay webhooks must be idempotent.** Use the event ID as a dedup key in Redis or in a `webhook_events` table when that lands.
+- **`docker compose down` keeps the named volumes.** Use `docker compose down -v` only when you actually want to wipe Postgres/Redis/Marzban state — and never in shared environments.
+- **Integration tests need Docker.** `internal/store` tests use testcontainers-go and spin up a real Postgres 16-alpine container. They skip with a clear message if Docker isn't reachable, so `go test ./...` succeeds locally even without Docker — but full coverage only runs when Docker is present (which is the case on CI's `ubuntu-latest` runners).
+- **The `db` struct tags on domain models are load-bearing.** `pgx.RowToAddrOfStructByName` reads them. If you rename a tag, you must update the corresponding `SELECT` column alias too (e.g., `COALESCE(payment_ref, '') AS payment_ref`).
+- **`MarzbanClient.httpClient` is the test seam.** Tests in `internal/transport/` swap in a stub `http.RoundTripper` via direct field assignment after constructing the client. If you make `httpClient` private (it already is) but break the field-assignment pattern by, say, making the struct opaque behind an interface, you'll need a different injection point — don't quietly tighten encapsulation without giving tests a way in.
+- **Marzban's `proxies` / `inbounds` vocabulary is wired in `defaultCreateBody()`.** The hard-coded `"VLESS TCP REALITY"` inbound tag must match what the operator configured in the panel. If you add new protocols (Trojan, Shadowsocks), extend `defaultCreateBody` rather than threading panel-specific names through the domain.

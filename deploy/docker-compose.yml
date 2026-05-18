@@ -1,0 +1,75 @@
+# Local-development stack for the VPN service.
+# Brings up PostgreSQL, Redis and Marzban on a shared bridge network.
+# See ../.env.example for the variables this file expects.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: vpn-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-vpn}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vpn}
+      POSTGRES_DB: ${POSTGRES_DB:-vpn}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vpn} -d ${POSTGRES_DB:-vpn}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - vpn-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: vpn-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - vpn-net
+
+  marzban:
+    image: gozargah/marzban:latest
+    container_name: vpn-marzban
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    ports:
+      - "8000:8000"
+    volumes:
+      - marzban-data:/var/lib/marzban
+      - marzban-certs:/var/lib/marzban/certs
+    networks:
+      - vpn-net
+
+  # The bot service itself is not yet containerised here — Step 5 still
+  # runs the binary on the host via `make build && ./bin/bot`. The env
+  # variables below are listed for documentation only, so a future
+  # bot-container stanza can mount them via env_file: ../.env.
+  #
+  # Bot-relevant variables (see .env.example for defaults):
+  #   TELEGRAM_BOT_TOKEN, TELEGRAM_USE_WEBHOOK, TELEGRAM_WEBHOOK_URL,
+  #   TELEGRAM_WEBHOOK_PORT (default 8443; only used when USE_WEBHOOK=true).
+
+volumes:
+  postgres-data:
+  redis-data:
+  marzban-data:
+  marzban-certs:
+
+networks:
+  vpn-net:
+    name: vpn-net
+    driver: bridge

@@ -1,0 +1,108 @@
+// Package store: PostgreSQL-backed implementation of domain.PromoCodeRepository.
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/antongavrilov88/vpn-service/internal/domain"
+)
+
+type promoCodeRepository struct {
+	pool *pgxpool.Pool
+}
+
+// NewPromoCodeRepository constructs a pgx-backed PromoCodeRepository.
+func NewPromoCodeRepository(pool *pgxpool.Pool) domain.PromoCodeRepository {
+	return &promoCodeRepository{pool: pool}
+}
+
+// q routes through the in-flight tx if one is on ctx, otherwise the pool.
+func (r *promoCodeRepository) q(ctx context.Context) querier {
+	if tx := TxFromContext(ctx); tx != nil {
+		return tx
+	}
+	return r.pool
+}
+
+const promoCodeSelect = `
+SELECT id, code, created_by_user_id, discount_type, discount_value,
+       max_uses, uses_count, expires_at, created_at
+FROM promo_codes
+`
+
+// Create inserts a new promo code. The DB UNIQUE constraint on code surfaces
+// as ErrAlreadyExists on collision.
+func (r *promoCodeRepository) Create(ctx context.Context, code *domain.PromoCode) error {
+	const q = `
+		INSERT INTO promo_codes
+			(id, code, created_by_user_id, discount_type, discount_value,
+			 max_uses, uses_count, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`
+	if code.ID == uuid.Nil {
+		code.ID = uuid.New()
+	}
+	if code.CreatedAt.IsZero() {
+		code.CreatedAt = time.Now().UTC()
+	}
+	if _, err := r.q(ctx).Exec(ctx, q,
+		code.ID, code.Code, code.CreatedByUserID, code.DiscountType,
+		code.DiscountValue, code.MaxUses, code.UsesCount, code.ExpiresAt,
+		code.CreatedAt,
+	); err != nil {
+		if isUniqueViolation(err) {
+			return domain.ErrAlreadyExists
+		}
+		return fmt.Errorf("store: create promo code: %w", err)
+	}
+	return nil
+}
+
+// GetByCode fetches a promo code by its textual code.
+func (r *promoCodeRepository) GetByCode(ctx context.Context, code string) (*domain.PromoCode, error) {
+	rows, err := r.q(ctx).Query(ctx, promoCodeSelect+`WHERE code = $1`, code)
+	if err != nil {
+		return nil, fmt.Errorf("store: query promo code: %w", err)
+	}
+	pc, err := pgx.CollectOneRow(rows, pgx.RowToAddrOfStructByName[domain.PromoCode])
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.ErrNotFound
+		}
+		return nil, fmt.Errorf("store: scan promo code: %w", err)
+	}
+	return pc, nil
+}
+
+// AtomicIncrement bumps uses_count by 1 in a single UPDATE that re-validates
+// max_uses and expires_at. The predicate runs inside the same statement so
+// concurrent redeemers can't both succeed past the cap.
+//
+// RETURNING gives us a Scan target — pgx.ErrNoRows in that path means the
+// WHERE clause filtered the row out (cap hit, expired, or unknown id), which
+// we report as ErrPromoExhausted.
+func (r *promoCodeRepository) AtomicIncrement(ctx context.Context, id uuid.UUID) error {
+	const q = `
+		UPDATE promo_codes
+		SET uses_count = uses_count + 1
+		WHERE id = $1
+		  AND (max_uses IS NULL OR uses_count < max_uses)
+		  AND (expires_at IS NULL OR expires_at > NOW())
+		RETURNING id
+	`
+	var returnedID uuid.UUID
+	if err := r.q(ctx).QueryRow(ctx, q, id).Scan(&returnedID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrPromoExhausted
+		}
+		return fmt.Errorf("store: atomic increment promo code: %w", err)
+	}
+	return nil
+}
