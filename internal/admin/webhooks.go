@@ -68,8 +68,17 @@ func (h *WebhookHandlers) HandleStripe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST only")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+	// MaxBytesReader (not io.LimitReader) so oversize payloads return 413
+	// rather than being truncated into a misleading signature failure.
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			h.logger.Warn().Str("provider", "stripe").Msg("body exceeds limit")
+			writeError(w, http.StatusRequestEntityTooLarge, "payload too large")
+			return
+		}
 		h.logger.Warn().Err(err).Msg("read stripe body")
 		writeError(w, http.StatusBadRequest, "read body")
 		return
@@ -88,8 +97,15 @@ func (h *WebhookHandlers) HandleBTCPay(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "POST only")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			h.logger.Warn().Str("provider", "btcpay").Msg("body exceeds limit")
+			writeError(w, http.StatusRequestEntityTooLarge, "payload too large")
+			return
+		}
 		h.logger.Warn().Err(err).Msg("read btcpay body")
 		writeError(w, http.StatusBadRequest, "read body")
 		return

@@ -221,8 +221,8 @@ type grantRequest struct {
 // failed; recovery worker will retry).
 func (h *AdminHandlers) GrantSubscription(w http.ResponseWriter, r *http.Request) {
 	var req grantRequest
-	if err := readJSONBody(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json body")
+	if err := readJSONBody(w, r, &req); err != nil {
+		writeJSONBodyError(w, err)
 		return
 	}
 	userID, err := uuid.Parse(req.UserID)
@@ -304,8 +304,8 @@ type createNodeRequest struct {
 // otherwise broken" hits the production fleet.
 func (h *AdminHandlers) CreateNode(w http.ResponseWriter, r *http.Request) {
 	var req createNodeRequest
-	if err := readJSONBody(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json body")
+	if err := readJSONBody(w, r, &req); err != nil {
+		writeJSONBodyError(w, err)
 		return
 	}
 	name := strings.TrimSpace(req.Name)
@@ -362,8 +362,8 @@ func (h *AdminHandlers) SetNodeActive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req setNodeActiveRequest
-	if err := readJSONBody(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json body")
+	if err := readJSONBody(w, r, &req); err != nil {
+		writeJSONBodyError(w, err)
 		return
 	}
 	if err := h.nodeRepo.SetActive(r.Context(), id, req.Active); err != nil {
@@ -435,8 +435,8 @@ type createPromoCodeRequest struct {
 // codes by the absence of that field.
 func (h *AdminHandlers) CreatePromoCode(w http.ResponseWriter, r *http.Request) {
 	var req createPromoCodeRequest
-	if err := readJSONBody(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json body")
+	if err := readJSONBody(w, r, &req); err != nil {
+		writeJSONBodyError(w, err)
 		return
 	}
 	code := strings.TrimSpace(req.Code)
@@ -573,11 +573,14 @@ func (h *AdminHandlers) GetStats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// readJSONBody decodes r.Body into v with a size cap. Centralised so every
-// handler applies the same body limit. Returns a generic error — callers
-// translate to the "invalid json body" 400 message.
-func readJSONBody(r *http.Request, v any) error {
-	body, err := io.ReadAll(io.LimitReader(r.Body, adminBodyLimit))
+// readJSONBody decodes r.Body into v with a size cap enforced by
+// http.MaxBytesReader (not io.LimitReader) so an oversize body surfaces
+// as *http.MaxBytesError instead of silently truncating into a confusing
+// JSON parse error. Callers translate the returned error via
+// writeJSONBodyError to get the right 400/413 split.
+func readJSONBody(w http.ResponseWriter, r *http.Request, v any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, adminBodyLimit)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		return err
 	}
