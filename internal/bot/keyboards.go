@@ -106,6 +106,24 @@ func PlanKeyboard() *telebot.ReplyMarkup {
 	return m
 }
 
+// PaymentLinkKeyboard returns a single-row inline keyboard with a URL
+// button. The URL button uses ReplyMarkup.URL (m.URL) — NOT m.Data — so
+// Telegram opens the link in the user's browser instead of routing through
+// our callback dispatcher (m.Data would never reach the browser at all).
+//
+// The button label varies by method so the user knows what to expect on
+// the other end of the link.
+func PaymentLinkKeyboard(method, url string) *telebot.ReplyMarkup {
+	m := &telebot.ReplyMarkup{}
+	label := "💳 Complete Payment"
+	if method == PayCrypto {
+		label = "₿ Pay with Crypto"
+	}
+	btn := m.URL(label, url)
+	m.Inline(m.Row(btn))
+	return m
+}
+
 // PayMethodKeyboard offers the two supported payment providers. The third
 // row carries the back button so the user can escape a half-finished flow.
 func PayMethodKeyboard() *telebot.ReplyMarkup {

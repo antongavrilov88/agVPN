@@ -2,9 +2,14 @@
 //
 // The worker shares the same store + service layout as the bot, but with a
 // narrower set of services: it doesn't process new payments (no milestone
-// trigger needed) so SubscriptionService is constructed with a nil
+// trigger needed), so SubscriptionService is constructed with a nil
 // MilestoneProcessor — Expire just runs UpdateStatus and tells
 // ProvisioningService to disable the user.
+//
+// Workers run as ticker loops with `done chan struct{}` shutdown. The
+// referral cron is stopped FIRST on shutdown, then the expiry checker —
+// the latter has more in-flight items per tick, so it gets the longer
+// drain window.
 package main
 
 import (
@@ -16,6 +21,7 @@ import (
 	"github.com/antongavrilov88/vpn-service/internal/promotions"
 	"github.com/antongavrilov88/vpn-service/internal/store"
 	"github.com/antongavrilov88/vpn-service/internal/transport"
+	"github.com/antongavrilov88/vpn-service/internal/worker"
 	"github.com/antongavrilov88/vpn-service/pkg/config"
 	"github.com/antongavrilov88/vpn-service/pkg/logger"
 )
@@ -48,14 +54,25 @@ func main() {
 	marzban := transport.NewMarzbanClient(cfg.Marzban, zl)
 	provisioning := transport.NewProvisioningService(nodeRepo, accountRepo, marzban, zl)
 
-	// Worker has no payment intake → nil milestone processor is safe.
-	_ = billing.NewSubscriptionService(subRepo, provisioning, referralRepo, rewardRepo, nil, transactor, zl)
-	_ = promotions.NewReferralService(referralRepo, rewardRepo, subRepo, transactor, zl)
+	// Worker has no payment intake → nil MilestoneProcessor is safe.
+	// SubscriptionService.CreateFromPayment is the only caller that would
+	// dereference it, and the worker doesn't invoke that path.
+	subs := billing.NewSubscriptionService(subRepo, provisioning, referralRepo, rewardRepo, nil, transactor, zl)
+	referrals := promotions.NewReferralService(referralRepo, rewardRepo, subRepo, transactor, zl)
 
-	// Scheduled jobs (expiry sweep, health checker, recurring drip) will be
-	// hooked up here once Step 6 lands.
+	expiry := worker.NewExpiryChecker(subs, zl)
+	cron := worker.NewReferralCron(referrals, zl)
+
+	expiry.Start()
+	cron.Start()
+	log.Info("workers started")
 
 	<-ctx.Done()
+	log.Info("shutdown signal received, stopping workers")
 
-	log.Info("shutdown signal received, stopping worker")
+	// Stop in REVERSE order: referral cron first (light work), expiry
+	// checker second (may have in-flight items per tick — give it the
+	// longer drain window between the two Stop calls).
+	cron.Stop()
+	expiry.Stop()
 }

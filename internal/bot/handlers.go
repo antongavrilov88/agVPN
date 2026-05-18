@@ -39,6 +39,8 @@ type Handlers struct {
 	promoSvc        *promotions.PromoService
 	referralSvc     *promotions.ReferralService
 	provisioningSvc *transport.ProvisioningService
+	stripeSvc       *billing.StripeService
+	btcpaySvc       *billing.BTCPayService
 	stateStore      *StateStore
 	logger          zerolog.Logger
 }
@@ -52,6 +54,8 @@ func NewHandlers(
 	promoSvc *promotions.PromoService,
 	referralSvc *promotions.ReferralService,
 	provisioningSvc *transport.ProvisioningService,
+	stripeSvc *billing.StripeService,
+	btcpaySvc *billing.BTCPayService,
 	stateStore *StateStore,
 	logger zerolog.Logger,
 ) *Handlers {
@@ -61,6 +65,8 @@ func NewHandlers(
 		promoSvc:        promoSvc,
 		referralSvc:     referralSvc,
 		provisioningSvc: provisioningSvc,
+		stripeSvc:       stripeSvc,
+		btcpaySvc:       btcpaySvc,
 		stateStore:      stateStore,
 		logger:          logger.With().Str("component", "bot.handlers").Logger(),
 	}
@@ -396,33 +402,58 @@ func (h *Handlers) HandlePlanCallback(c telebot.Context) error {
 	return c.Send("Choose how to pay:", PayMethodKeyboard(), htmlOpts)
 }
 
-// HandlePayMethodCallback finalises the (currently stubbed) purchase flow.
-// State has expired (StateIdle / not StateAwaitingPayMethod) → tell the
-// user to start again. Otherwise we send the stub message and reset state.
+// HandlePayMethodCallback finalises the purchase flow: it calls the chosen
+// payment service to mint a checkout/invoice URL, then sends the user a
+// PaymentLinkKeyboard with the URL button.
+//
+// State reset is in a defer at the top of the function (not on the happy
+// path) — same Step 5 invariant as handlePromoCodeInput. An early error
+// mid-function would otherwise pin the user in StateAwaitingPayMethod
+// until the 10-minute TTL.
 func (h *Handlers) HandlePayMethodCallback(c telebot.Context) error {
 	defer func() { _ = c.Respond() }()
+	chatID := chatIDFromCtx(c)
+	defer func() {
+		if err := h.stateStore.Reset(context.Background(), chatID); err != nil {
+			h.logger.Warn().Err(err).Int64("chat_id", chatID).Msg("reset state after pay-method")
+		}
+	}()
+
 	cb := c.Callback()
 	if cb == nil {
 		return nil
 	}
-	chatID := chatIDFromCtx(c)
+
 	state, err := h.stateStore.Get(context.Background(), chatID)
 	if err != nil {
+		// Redis errors are operator concerns, not "session expired".
 		h.logger.Warn().Err(err).Int64("chat_id", chatID).Msg("read pay-method state")
 		return c.Send(GenericErrorMessage, htmlOpts)
 	}
 	if state.Key != StateAwaitingPayMethod || state.PlanID == "" {
 		return c.Send(SessionExpiredMessage, MainMenu(), htmlOpts)
 	}
+	user := h.userFromCtx(c)
+	if user == nil {
+		return c.Send(GenericErrorMessage, htmlOpts)
+	}
+
 	method := strings.TrimSpace(cb.Data)
-	if method != PayStripe && method != PayCrypto {
+	var url string
+	switch method {
+	case PayStripe:
+		url, err = h.stripeSvc.CreateCheckoutSession(context.Background(), user.ID, state.PlanID)
+	case PayCrypto:
+		url, err = h.btcpaySvc.CreateInvoice(context.Background(), user.ID, state.PlanID)
+	default:
 		h.logger.Warn().Str("method", method).Msg("unknown pay method in callback")
 		return c.Send(GenericErrorMessage, htmlOpts)
 	}
-	if err := h.stateStore.Reset(context.Background(), chatID); err != nil {
-		h.logger.Warn().Err(err).Int64("chat_id", chatID).Msg("reset state after pay-method")
+	if err != nil {
+		h.logger.Error().Err(err).Str("plan", state.PlanID).Str("method", method).Msg("create payment link")
+		return c.Send(GenericErrorMessage, htmlOpts)
 	}
-	return c.Send(PaymentLinkPlaceholder(state.PlanID, method), MainMenu(), htmlOpts)
+	return c.Send(PaymentLinkMessage(method, state.PlanID), PaymentLinkKeyboard(method, url), htmlOpts)
 }
 
 // escapeHTML is a tiny html.EscapeString wrapper so we can re-route through

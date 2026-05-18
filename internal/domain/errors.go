@@ -29,4 +29,10 @@ var (
 	// ErrNoActiveNode is returned by node selection when no healthy, active
 	// VPN node is available to fulfil a provisioning request.
 	ErrNoActiveNode = errors.New("no active vpn node available")
+
+	// ErrWebhookSignature is returned by payment webhook handlers when
+	// signature verification fails. The HTTP layer translates this to 400
+	// so that Stripe/BTCPay do NOT retry (retries are 5xx); a 400 means
+	// "the request itself is not authentic, don't bother retrying".
+	ErrWebhookSignature = errors.New("invalid webhook signature")
 )

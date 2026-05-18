@@ -29,10 +29,43 @@
 - `domain.PaymentProvider` — `PaymentProviderStripe`, `PaymentProviderBTCPay`, `PaymentProviderPromo`.
 - `domain.Transactor` — `WithTx(ctx, fn)`. **Verify the implementation in `internal/store/transactor.go` supports a nested `WithTx` call (reuse the outer tx via `TxFromContext`) BEFORE writing Part B.** If it doesn't yet, fix the transactor in the same PR — the idempotency contract depends on this.
 - `bot.Handlers` — bot handler struct; Step 5 wired it without payment services. Part E adds `stripeSvc` + `btcpaySvc` fields and replaces the stub in `HandlePayMethodCallback`.
-- `cmd/admin/main.go` and `cmd/worker/main.go` — currently `<-ctx.Done()` placeholders. Both must be wired in this step.
+- `cmd/admin/main.go` is currently a pure `<-ctx.Done()` placeholder. `cmd/worker/main.go` is partly wired — it builds repos, marzban, provisioning, `SubscriptionService`, and `ReferralService` then discards them with `_ = ...` because no workers consume them yet. Expect to *uncomment* and connect, not greenfield.
 - `pkg/config/config.go` — has `StripeConfig{SecretKey, WebhookSecret}` and `BTCPayConfig{URL, APIKey, StoreID}`. You'll add an `AdminConfig` in Part D.
 
 **Tool-use note for the implementer:** before writing Part C, run a context7 lookup against the actual BTCPay Server v1 API to confirm (a) the invoice-create JSON schema, (b) the webhook event type name for a settled invoice (likely `InvoiceSettled` but verify), and (c) the HMAC header name + prefix format (likely `BTCPay-Sig: sha256=...` but the historical API also used `X-Btcpay-Sig` — pin the one that matches your version). Hallucinating an API field name here is the most likely failure mode of this step.
+
+---
+
+## Part 0 — Prerequisite: nested `WithTx` support in the transactor
+
+Stop here before writing Parts A–G. The webhook-idempotency contract requires that `s.transactor.WithTx(ctx, func(txCtx) { ... s.subSvc.CreateFromPayment(txCtx, ...) ... })` runs the inner `CreateFromPayment` work inside the *same* transaction as the outer `Record`. `CreateFromPayment` itself wraps its body in `s.transactor.WithTx(ctx, fn)` (see `internal/billing/service.go` — `CreateFromPayment` at the `s.transactor.WithTx(...)` call), so the outer/inner relationship is nested by construction.
+
+**The current `PgxTransactor.WithTx` does NOT support this.** It unconditionally calls `t.pool.BeginTx(ctx, ...)` and never checks `TxFromContext(ctx)`. With it as-is: the outer tx holds the `payment_events` row; the inner tx starts a *separate* transaction against the pool and commits the subscription independently. A failure between the inner commit and the outer commit leaves a subscription with no idempotency row — duplicate webhook re-creates the subscription. The idempotency invariant is silently broken.
+
+Fix it first, in the same PR, with a passthrough:
+
+```go
+// internal/store/transactor.go
+func (t *PgxTransactor) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
+    // If a tx is already in flight on ctx, reuse it. The OUTER caller owns
+    // commit/rollback — nested calls just run inside the existing scope.
+    // Savepoints would be the gold-plated answer, but a passthrough is
+    // sufficient here because Step 4's contract is "outer caller owns the tx".
+    if existing := TxFromContext(ctx); existing != nil {
+        return fn(ctx)
+    }
+
+    tx, err := t.pool.BeginTx(ctx, pgx.TxOptions{})
+    if err != nil {
+        return fmt.Errorf("store: begin tx: %w", err)
+    }
+    // ... rest of the existing body unchanged
+}
+```
+
+Add a unit test in `internal/store/transactor_test.go` (or wherever the transactor's tests live): two nested `WithTx` calls, inner returns an error, assert the OUTER tx rolls back and nothing is persisted. Then a happy-path test: nested `WithTx`, both succeed, single commit observed.
+
+Once Part 0 is committed (or staged with the rest of the PR), proceed to Part A.
 
 ---
 
@@ -85,7 +118,7 @@ type PaymentEventRepository interface {
 }
 ```
 
-**`internal/store/payment_event_repo.go`** — follow existing repo conventions: `q(ctx)` helper, `pgx.RowToAddrOfStructByName`, unique-violation → `ErrAlreadyExists` translation, parameterised SQL. **`internal/domain/mocks/payment_event_repository.go`** — repo-mock style (return zero values when Fn is nil, NOT the panic-on-unset style used by `TransportClientMock`).
+**`internal/store/payment_event_repo.go`** — follow existing repo conventions: `q(ctx)` helper, `pgx.RowToAddrOfStructByName`, unique-violation → `ErrAlreadyExists` translation via the existing `isUniqueViolation(err)` helper (see how `subscription_repo.go`'s `Create` uses it), parameterised SQL. **`internal/domain/mocks/payment_event_repository.go`** — repo-mock style (return zero values when Fn is nil, NOT the panic-on-unset style used by `TransportClientMock`).
 
 Repository integration tests follow Step 2's testcontainers pattern.
 
@@ -240,7 +273,7 @@ func NewBTCPayService(
       return fmt.Errorf("btcpay: %w", domain.ErrWebhookSignature)
   }
   ```
-  Constant-time comparison only — `==` on strings leaks timing.
+  Constant-time comparison only — `==` on strings leaks timing. Apply `strings.ToLower(sigHeader)` before the compare (or lowercase both sides): `hex.EncodeToString` returns lowercase hex, and some BTCPay versions ship the signature header in mixed case. A byte-equal failure on a correct HMAC because of case mismatch is the silent failure mode here.
 - Unmarshal the payload to get `type`, `invoiceId`, `metadata.user_id`, `metadata.plan_id`. If `metadata` is NOT echoed on the webhook (verify in step C0), fall back to a GET against `/api/v1/stores/{storeID}/invoices/{invoiceId}` to fetch it.
 - Only handle the settled-invoice event type (e.g. `InvoiceSettled`). All others → return nil.
 - Same `transactor.WithTx` + `Record → CreateFromPayment` pattern as Stripe. Same critical invariants. `provider = "btcpay"`, `EventID = invoiceId`.
@@ -292,6 +325,8 @@ Plus in the top-level `Config` struct: `Admin AdminConfig`. Update `.env.example
 
 `TELEGRAM_BOT_USERNAME` is required because the bot username is needed at config-load time for Stripe/BTCPay return URLs; we can't wait for `c.Bot().Me.Username` here because the admin binary doesn't connect to Telegram.
 
+**Drift risk:** this becomes a second source of truth for the bot username. The bot binary reads the live `c.Bot().Me.Username` at runtime (see `HandleReferral` building the share URL). Rename the bot in BotFather without updating `TELEGRAM_BOT_USERNAME` and payment redirects will point at the stale username while the referral share URL keeps working. Call this out in the AGENTS.md Step 6 block so a future operator catches it.
+
 ### `cmd/admin/main.go`
 
 Mirror `cmd/bot/main.go`'s wiring style: build `pool`, `redisClient`, repos, services (`UserService`, `SubscriptionService`, the new `StripeService` + `BTCPayService` + `PaymentEventRepository`), then `webhook.New(...)`, `srv.Start()`, block on signal, `srv.Stop(ctx)`.
@@ -325,7 +360,13 @@ func (h *Handlers) HandlePayMethodCallback(c telebot.Context) error {
     if cb == nil { return nil }
 
     state, err := h.stateStore.Get(context.Background(), chatID)
-    if err != nil || state.Key != StateAwaitingPayMethod || state.PlanID == "" {
+    if err != nil {
+        // Redis errors are operator concerns, not "your session expired" —
+        // keep them split so the user-facing copy matches the failure mode.
+        h.logger.Warn().Err(err).Int64("chat_id", chatID).Msg("read pay-method state")
+        return c.Send(GenericErrorMessage, htmlOpts)
+    }
+    if state.Key != StateAwaitingPayMethod || state.PlanID == "" {
         return c.Send(SessionExpiredMessage, MainMenu(), htmlOpts)
     }
     user := h.userFromCtx(c)
@@ -377,11 +418,29 @@ The button label is method-dependent: `"💳 Complete Payment"` for Stripe, `"�
 
 It was an intentional Step 5 stub. Step 6 replaces it. **Also remove `TestPaymentLinkPlaceholder_AnnouncesStub`** from `messages_test.go` — that test was a guard against accidentally promoting the stub; once the stub is gone, the guard is dead code.
 
+**Ordering matters:** rewrite `HandlePayMethodCallback` FIRST (the new version no longer references `PaymentLinkPlaceholder`), THEN delete the function and its test in the same commit. Reverse order leaves `handlers.go` with a dangling call site and a compile failure mid-step.
+
 ---
 
 ## Part F — Workers (`internal/worker/`)
 
 Both workers live in their own files under `internal/worker/`. The shared shutdown pattern is `done chan struct{}`, NOT `context.WithCancel` — simpler and sufficient for a ticker loop. Between items within one tick, do a non-blocking `select` to stay responsive to shutdown when the work list is long.
+
+### Prerequisite: `SubscriptionService.ListExpiring` pass-through
+
+`SubscriptionRepository.ListExpiring` exists today (Step 2) but `SubscriptionService` does NOT expose it — only `Expire(ctx, sub)` lives there. The worker as written calls `w.subSvc.ListExpiring(...)`, so add a one-line pass-through to `internal/billing/service.go` before writing the worker, to keep the worker's dependency on the service rather than the repo:
+
+```go
+// ListExpiring delegates to the subscription repository. Pass-through so
+// the expiry worker depends on SubscriptionService — the same surface every
+// other consumer of subscriptions already uses — rather than reaching into
+// SubscriptionRepository directly.
+func (s *SubscriptionService) ListExpiring(ctx context.Context, before time.Time) ([]*domain.Subscription, error) {
+    return s.subs.ListExpiring(ctx, before)
+}
+```
+
+The Part G `expirySource` interface in `internal/worker/` then has `*billing.SubscriptionService` as its concrete implementer for free.
 
 ### `internal/worker/expiry_checker.go`
 
@@ -408,7 +467,7 @@ for {
     case <-ticker.C:
         // jitter the next tick too
         ticker.Reset(jittered(time.Hour, 5*time.Minute))
-        subs, err := w.subSvc.ListExpiring(ctx, time.Now())
+        subs, err := w.subSvc.ListExpiring(ctx, time.Now().UTC())
         if err != nil { logErr; continue }
         for _, sub := range subs {
             // CRITICAL: shutdown responsiveness mid-list.
@@ -428,7 +487,7 @@ for {
 
 `jittered(base, spread)` adds ±spread to base — prevents thundering herd if multiple worker instances run concurrently (which they shouldn't, but defence in depth).
 
-**Note on `ListExpiring`:** the existing signature `ListExpiring(ctx, before time.Time) ([]*Subscription, error)` returns active subs whose `ends_at < before`. Pass `time.Now().UTC()` so any sub past its end-time becomes a target.
+**Note on `ListExpiring`:** the existing repo signature `ListExpiring(ctx, before time.Time) ([]*Subscription, error)` returns active subs whose `ends_at < before`. The worker uses `time.Now().UTC()` (Step 2's "UTC everywhere" convention) so any sub past its end-time becomes a target — and so logs/tests assert on UTC timestamps consistently.
 
 ### `internal/worker/referral_cron.go`
 
@@ -444,7 +503,7 @@ Mirror `cmd/bot/main.go`'s wiring. Build the service graph (no Stripe/BTCPay nee
 
 Follow the project's test conventions (Step 2 → testcontainers for repos; Step 3 → `httptest`/`http.RoundTripper` for clients; Step 4/5 → hand-rolled mocks for services).
 
-**`internal/billing/stripe_service_test.go`** — use `stripe.SetBackend("api", &stripe.BackendImpl{URL: testServer.URL, ...})` to point the SDK at an `httptest.Server`. Required cases:
+**`internal/billing/stripe_service_test.go`** — use `stripe.SetBackend("api", &stripe.BackendImpl{URL: testServer.URL, ...})` to point the SDK at an `httptest.Server`. (This is the v76/v77 test-backend API; newer Stripe Go majors moved to a per-client injection model. Verify the incantation against whichever major `go get` actually resolves — don't copy-paste this verbatim without confirming.) Required cases:
 
 - `TestCreateCheckoutSession_Success` — mock returns a session URL; service returns it; `ExpiresAt` is within ±5s of `now + 30min`.
 - `TestHandleWebhook_ValidEvent_CreatesSubscription` — valid sig + `checkout.session.completed` → `CreateFromPayment` invoked exactly once with the metadata user_id/plan_id.

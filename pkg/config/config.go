@@ -24,6 +24,7 @@ type Config struct {
 	Marzban  MarzbanConfig  `env-prefix:""`
 	Stripe   StripeConfig   `env-prefix:""`
 	BTCPay   BTCPayConfig   `env-prefix:""`
+	Admin    AdminConfig    `env-prefix:""`
 }
 
 type ServerConfig struct {
@@ -66,6 +67,24 @@ type BTCPayConfig struct {
 	URL     string `env:"BTCPAY_URL" env-required:"true"`
 	APIKey  string `env:"BTCPAY_API_KEY" env-required:"true"`
 	StoreID string `env:"BTCPAY_STORE_ID" env-required:"true"`
+}
+
+// AdminConfig sits on the cmd/admin entrypoint. Two things live here that
+// don't fit the existing buckets:
+//   - Port: the public HTTP edge for webhooks (and future /admin/* routes).
+//   - BotUsername: the bot's Telegram handle, needed at config-load time to
+//     build the Stripe/BTCPay return URLs. The bot binary reads this from
+//     the live Telegram API (c.Bot().Me.Username) at runtime; this env var
+//     is a second source of truth that operators must keep in sync if the
+//     bot is renamed in BotFather (see AGENTS.md Step 6 block).
+//   - BTCPayWebhookSecret: a separate secret from the BTCPay API key, used
+//     for HMAC verification of incoming webhooks. BTCPay generates this when
+//     you register the webhook in the store dashboard; it's not the same as
+//     BTCPAY_API_KEY (which signs outbound API calls).
+type AdminConfig struct {
+	Port                int    `env:"ADMIN_PORT" env-default:"8080"`
+	BotUsername         string `env:"TELEGRAM_BOT_USERNAME" env-required:"true"`
+	BTCPayWebhookSecret string `env:"BTCPAY_WEBHOOK_SECRET" env-required:"true"`
 }
 
 // MustLoad reads configuration from the environment and panics with a clear

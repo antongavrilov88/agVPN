@@ -54,14 +54,22 @@ services:
     networks:
       - vpn-net
 
-  # The bot service itself is not yet containerised here — Step 5 still
-  # runs the binary on the host via `make build && ./bin/bot`. The env
-  # variables below are listed for documentation only, so a future
-  # bot-container stanza can mount them via env_file: ../.env.
+  # The bot, worker, and admin services run on the host today via
+  # `make build && ./bin/<binary>`. The env variables below are documented
+  # for a future container stanza that would mount them via env_file: ../.env.
   #
   # Bot-relevant variables (see .env.example for defaults):
   #   TELEGRAM_BOT_TOKEN, TELEGRAM_USE_WEBHOOK, TELEGRAM_WEBHOOK_URL,
   #   TELEGRAM_WEBHOOK_PORT (default 8443; only used when USE_WEBHOOK=true).
+  #
+  # Admin-relevant variables (cmd/admin — webhook HTTP edge, Step 6):
+  #   ADMIN_PORT (default 8080), TELEGRAM_BOT_USERNAME, BTCPAY_WEBHOOK_SECRET.
+  #   TELEGRAM_BOT_USERNAME is shared with the bot binary's runtime value via
+  #   the bot rename caveat documented in AGENTS.md Step 6.
+  #
+  # Worker-relevant variables (cmd/worker — Step 6):
+  #   The worker reuses DATABASE_URL, REDIS_ADDR, and the Marzban triple; no
+  #   payment env vars needed (workers don't process new payments).
 
 volumes:
   postgres-data:

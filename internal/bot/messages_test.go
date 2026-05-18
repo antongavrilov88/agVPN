@@ -4,7 +4,7 @@
 // the handler tests assert on them when the bot sends a given message, and
 // duplicating the literal text here would just couple the tests to the copy
 // without exercising behaviour. The formatter functions (StatusMessage,
-// ReferralMessage, PromoRedeemedMessage, PaymentLinkPlaceholder) DO have
+// ReferralMessage, PromoRedeemedMessage, PaymentLinkMessage) DO have
 // behaviour worth pinning: days-remaining math, share-URL composition,
 // the deliberate "Step 6 stub" marker.
 package bot
@@ -59,16 +59,17 @@ func TestPromoRedeemedMessage_IncludesEndDate(t *testing.T) {
 	}
 }
 
-// TestPaymentLinkPlaceholder_AnnouncesStub: the placeholder must say it is
-// a stub so neither users nor operators mistake it for a real payment URL.
-// This guard is explicit in the spec — removing the marker is exactly the
-// kind of change we don't want to land silently.
-func TestPaymentLinkPlaceholder_AnnouncesStub(t *testing.T) {
-	out := PaymentLinkPlaceholder("3m", "stripe")
-	if !strings.Contains(out, "Step 6") {
-		t.Errorf("PaymentLinkPlaceholder should include 'Step 6', got:\n%s", out)
+// TestPaymentLinkMessage_AnnouncesExpiry: the message must call out the
+// 30-minute expiry. That copy is the bot's only contract with the user
+// about how long their link works — and it's pinned to three upstream
+// constants (Stripe ExpiresAt, BTCPay expirationMinutes, here). The guard
+// catches accidental drift if any of the three change without the others.
+func TestPaymentLinkMessage_AnnouncesExpiry(t *testing.T) {
+	out := PaymentLinkMessage("stripe", "3m")
+	if !strings.Contains(out, "30 minutes") {
+		t.Errorf("PaymentLinkMessage should mention 30-minute expiry, got:\n%s", out)
 	}
-	if !strings.Contains(out, "3m") || !strings.Contains(out, "stripe") {
-		t.Errorf("PaymentLinkPlaceholder should echo planID and method, got:\n%s", out)
+	if !strings.Contains(out, "3m") {
+		t.Errorf("PaymentLinkMessage should echo planID, got:\n%s", out)
 	}
 }

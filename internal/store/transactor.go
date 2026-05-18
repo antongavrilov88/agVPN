@@ -68,7 +68,18 @@ func NewTransactor(pool *pgxpool.Pool) domain.Transactor {
 // returns a non-nil error, the transaction is rolled back; otherwise it is
 // committed. Panics inside fn trigger a rollback before re-panicking so the
 // goroutine state remains consistent.
+//
+// Nested calls reuse the outer transaction: if ctx already carries a tx
+// (set by an outer WithTx), this call invokes fn(ctx) directly without
+// starting a new tx — the outer caller owns commit/rollback. This makes
+// service-level WithTx compositions safe (e.g. a webhook handler that wraps
+// Record + SubscriptionService.CreateFromPayment in one tx, where
+// CreateFromPayment itself uses WithTx internally).
 func (t *PgxTransactor) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	if TxFromContext(ctx) != nil {
+		return fn(ctx)
+	}
+
 	tx, err := t.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("store: begin tx: %w", err)

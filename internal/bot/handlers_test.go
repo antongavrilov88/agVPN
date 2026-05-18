@@ -80,7 +80,12 @@ func newHandlerFixture(t *testing.T) *handlerFixture {
 	prov := transport.NewProvisioningService(nodes, accounts, tc, zerolog.Nop())
 	subSvc := billing.NewSubscriptionService(subs, prov, referrals, rewards, referralSvc, tx, zerolog.Nop())
 
-	h := NewHandlers(userSvc, subSvc, promoSvc, referralSvc, prov, stateStore, zerolog.Nop())
+	// stripeSvc/btcpaySvc are nil because none of the handler tests in this
+	// file exercise HandlePayMethodCallback; the payment services are
+	// dereferenced only inside that handler. A dedicated test for it would
+	// stub them via the same interface seam pattern stripe_service_test.go
+	// uses, or use real services with mock subscription/event repos.
+	h := NewHandlers(userSvc, subSvc, promoSvc, referralSvc, prov, nil, nil, stateStore, zerolog.Nop())
 
 	return &handlerFixture{
 		h: h, users: users, subs: subs, promos: promos, referrals: referrals,

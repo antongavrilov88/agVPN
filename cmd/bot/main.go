@@ -73,11 +73,20 @@ func main() {
 	referrals := promotions.NewReferralService(referralRepo, rewardRepo, subRepo, transactor, zl)
 	subs := billing.NewSubscriptionService(subRepo, provisioning, referralRepo, rewardRepo, referrals, transactor, zl)
 
+	// Payment services: the bot mints checkout / invoice URLs on
+	// HandlePayMethodCallback. The webhook ingestion side of the same
+	// services runs in cmd/admin — they share the SubscriptionService
+	// instance only by happenstance of the cmd/* binaries being separate
+	// processes, NOT through any cross-binary state.
+	eventRepo := store.NewPaymentEventRepository(pool)
+	stripeSvc := billing.NewStripeService(cfg.Stripe, cfg.Admin.BotUsername, subs, eventRepo, transactor, zl)
+	btcpaySvc := billing.NewBTCPayService(cfg.BTCPay, cfg.Admin.BTCPayWebhookSecret, cfg.Admin.BotUsername, subs, eventRepo, transactor, zl)
+
 	// Bot wiring: state store, handlers, telebot setup. The bot rate-limit
 	// reaches into the same Redis client; the state store namespaces under
 	// "bot:state:" so it can't collide with the cache or the rate-limit keys.
 	stateStore := bot.NewStateStore(redisClient)
-	handlers := bot.NewHandlers(users, subs, promos, referrals, provisioning, stateStore, zl)
+	handlers := bot.NewHandlers(users, subs, promos, referrals, provisioning, stripeSvc, btcpaySvc, stateStore, zl)
 
 	botSvc, err := bot.New(cfg.Telegram, users, handlers, redisClient, zl)
 	if err != nil {
