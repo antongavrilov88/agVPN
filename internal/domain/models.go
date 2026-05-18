@@ -99,6 +99,21 @@ type VPNAccount struct {
 	CreatedAt       time.Time `db:"created_at"        json:"created_at"`
 }
 
+// PaymentEvent records a webhook delivery that has already been processed.
+// The unique (provider, event_id) constraint at the SQL layer is the
+// idempotency lock — see PaymentEventRepository.Record for the contract.
+// UserID is nullable because we may want to record events whose metadata
+// failed to resolve to a user (diagnostic value > strict referential
+// integrity at this surface).
+type PaymentEvent struct {
+	ID          uuid.UUID  `db:"id"           json:"id"`
+	Provider    string     `db:"provider"     json:"provider"`
+	EventID     string     `db:"event_id"     json:"event_id"`
+	UserID      *uuid.UUID `db:"user_id"      json:"user_id,omitempty"`
+	PlanID      string     `db:"plan_id"      json:"plan_id"`
+	ProcessedAt time.Time  `db:"processed_at" json:"processed_at"`
+}
+
 // IsActive reports whether the subscription is in the active state and has
 // not yet reached its end timestamp.
 func (s *Subscription) IsActive() bool {

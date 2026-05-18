@@ -260,3 +260,11 @@ func (s *SubscriptionService) GetActive(ctx context.Context, userID uuid.UUID) (
 	}
 	return sub, nil
 }
+
+// ListExpiring delegates to the subscription repository. Pass-through so the
+// expiry worker depends on SubscriptionService — the same surface every other
+// consumer of subscriptions already uses — rather than reaching into
+// SubscriptionRepository directly.
+func (s *SubscriptionService) ListExpiring(ctx context.Context, before time.Time) ([]*domain.Subscription, error) {
+	return s.subs.ListExpiring(ctx, before)
+}

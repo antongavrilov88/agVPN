@@ -26,6 +26,7 @@ const pgImage = "postgres:16-alpine"
 var migrationFiles = []string{
 	"001_initial_schema.up.sql",
 	"002_add_subscription_version.up.sql",
+	"003_payment_events.up.sql",
 }
 
 func TestMain(m *testing.M) {
@@ -104,6 +105,7 @@ func truncateAll(t *testing.T, ctx context.Context) {
 	t.Helper()
 	const q = `
 		TRUNCATE TABLE
+			payment_events,
 			vpn_accounts, vpn_nodes,
 			referral_rewards, referrals,
 			promo_codes, subscriptions, users

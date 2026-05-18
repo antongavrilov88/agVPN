@@ -99,6 +99,23 @@ type VPNNodeRepository interface {
 	UpdateHealth(ctx context.Context, id uuid.UUID, status HealthStatus, checkedAt time.Time) error
 }
 
+// PaymentEventRepository persists processed-webhook records. The unique
+// (provider, event_id) constraint is the idempotency lock for at-least-once
+// webhook delivery — concrete implementations translate the unique violation
+// to ErrAlreadyExists on Record.
+type PaymentEventRepository interface {
+	// Record inserts a new event row. Returns ErrAlreadyExists when the
+	// (provider, event_id) pair already exists — that's the unique
+	// constraint acting as the lock. Callers wrap this in transactor.WithTx
+	// so the event-row insert and the subscription mutation commit together.
+	Record(ctx context.Context, event *PaymentEvent) error
+
+	// IsProcessed is for diagnostic lookups (admin tooling, log correlation).
+	// The webhook hot path MUST NOT branch on this — use Record +
+	// ErrAlreadyExists instead, which is race-free.
+	IsProcessed(ctx context.Context, provider, eventID string) (bool, error)
+}
+
 // VPNAccountRepository persists and retrieves VPNAccount records.
 type VPNAccountRepository interface {
 	// Create inserts a new VPN account.

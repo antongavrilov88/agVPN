@@ -141,22 +141,37 @@ func PromoRedeemedMessage(sub *domain.Subscription) string {
 	)
 }
 
-// PaymentLinkPlaceholder is the deliberate stub for Step 6. It echoes the
-// chosen plan + method so operators can confirm the right callback fired,
-// AND announces itself as a stub so neither party mistakes it for a real
-// payment URL. The "Step 6 stub" wording is load-bearing — TestPaymentLink-
-// Placeholder_AnnouncesStub will fail if it goes missing.
-func PaymentLinkPlaceholder(planID, method string) string {
+// PaymentLinkMessage renders the lead-in copy for a generated payment URL.
+// Pairs with PaymentLinkKeyboard, which carries the actual clickable URL
+// button — the URL itself never appears as plaintext (Telegram clients
+// truncate long URLs and the user can't paste them anywhere useful).
+//
+// The 30-minute expiry text MUST stay in sync with two upstream values:
+//   - billing.StripeService.CreateCheckoutSession's ExpiresAt (30 min)
+//   - billing.BTCPayService.CreateInvoice's checkout.expirationMinutes (30)
+// Drift between any of these three and we're lying to the user about how
+// long their link works.
+func PaymentLinkMessage(method, planID string) string {
+	provider := ""
+	switch method {
+	case "stripe":
+		provider = "card"
+	case "crypto":
+		provider = "crypto"
+	default:
+		provider = method
+	}
 	price := ""
 	if cents, ok := billing.PlanPriceCents[planID]; ok {
 		price = " (" + billing.FormatUSD(cents) + ")"
 	}
 	return strings.Join([]string{
-		"🛠️ <b>Payment integration coming soon</b>",
+		"💸 <b>Your payment link is ready</b>",
 		"",
 		fmt.Sprintf("Plan: <code>%s</code>%s", planID, price),
-		fmt.Sprintf("Method: <code>%s</code>", method),
+		fmt.Sprintf("Method: <code>%s</code>", provider),
 		"",
-		"<i>Step 6 stub: payment integration coming soon. The real payment URL will appear here once Step 6 lands.</i>",
+		"Tap the button below to complete your payment.",
+		"⏱️ The link expires in 30 minutes.",
 	}, "\n")
 }
