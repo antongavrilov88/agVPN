@@ -35,4 +35,20 @@ var (
 	// so that Stripe/BTCPay do NOT retry (retries are 5xx); a 400 means
 	// "the request itself is not authentic, don't bother retrying".
 	ErrWebhookSignature = errors.New("invalid webhook signature")
+
+	// ErrPromoInUse is returned by PromoCodeRepository.DeleteIfUnused when
+	// the code has already been redeemed at least once. Predicate-in-DELETE
+	// means we never have to check uses_count from the handler — the SQL
+	// statement is the lock.
+	ErrPromoInUse = errors.New("promo code in use")
+
+	// ErrNodeActive is returned by VPNNodeRepository.DeleteIfInactive when
+	// the node is still flagged active. Operators must deactivate before
+	// deleting so traffic does not get routed to a half-deleted node.
+	ErrNodeActive = errors.New("vpn node is active")
+
+	// ErrGrantInvalid is returned by SubscriptionService.Grant when the
+	// admin-supplied days or reason fail validation. The admin API maps
+	// this to HTTP 422.
+	ErrGrantInvalid = errors.New("invalid grant arguments")
 )

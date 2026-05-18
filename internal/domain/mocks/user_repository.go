@@ -11,10 +11,12 @@ import (
 
 // UserRepository is a hand-written mock of domain.UserRepository.
 type UserRepository struct {
-	CreateFn          func(ctx context.Context, user *domain.User) error
-	GetByIDFn         func(ctx context.Context, id uuid.UUID) (*domain.User, error)
-	GetByTelegramIDFn func(ctx context.Context, telegramID int64) (*domain.User, error)
-	SoftDeleteFn      func(ctx context.Context, id uuid.UUID) error
+	CreateFn            func(ctx context.Context, user *domain.User) error
+	GetByIDFn           func(ctx context.Context, id uuid.UUID) (*domain.User, error)
+	GetByTelegramIDFn   func(ctx context.Context, telegramID int64) (*domain.User, error)
+	SoftDeleteFn        func(ctx context.Context, id uuid.UUID) error
+	ListWithActiveEndFn func(ctx context.Context, offset, limit int) ([]domain.UserWithActiveEnd, error)
+	CountFn             func(ctx context.Context) (int, error)
 }
 
 var _ domain.UserRepository = (*UserRepository)(nil)
@@ -49,4 +51,20 @@ func (m *UserRepository) SoftDelete(ctx context.Context, id uuid.UUID) error {
 		return nil
 	}
 	return m.SoftDeleteFn(ctx, id)
+}
+
+// ListWithActiveEnd invokes ListWithActiveEndFn or returns (nil, nil) if unset.
+func (m *UserRepository) ListWithActiveEnd(ctx context.Context, offset, limit int) ([]domain.UserWithActiveEnd, error) {
+	if m.ListWithActiveEndFn == nil {
+		return nil, nil
+	}
+	return m.ListWithActiveEndFn(ctx, offset, limit)
+}
+
+// Count invokes CountFn or returns (0, nil) if unset.
+func (m *UserRepository) Count(ctx context.Context) (int, error) {
+	if m.CountFn == nil {
+		return 0, nil
+	}
+	return m.CountFn(ctx)
 }

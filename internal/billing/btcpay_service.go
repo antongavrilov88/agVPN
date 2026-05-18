@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
 
 	"github.com/antongavrilov88/vpn-service/internal/domain"
@@ -67,11 +68,18 @@ type BTCPayService struct {
 	eventRepo     domain.PaymentEventRepository
 	transactor    domain.Transactor
 	logger        zerolog.Logger
+	// webhookEvents may be nil in tests; production wires the
+	// *metrics.Metrics.WebhookEvents CounterVec.
+	webhookEvents webhookOutcomeCounter
 }
 
 // NewBTCPayService wires a BTCPayService. The webhookSecret comes from
 // AdminConfig (a separate env var, BTCPAY_WEBHOOK_SECRET); BTCPayConfig
 // only carries the API access credentials.
+//
+// webhookEvents is allowed to be nil so tests can skip the metrics surface;
+// production callers MUST pass m.WebhookEvents so success / duplicate /
+// error are distinguishable.
 func NewBTCPayService(
 	cfg config.BTCPayConfig,
 	webhookSecret string,
@@ -79,8 +87,13 @@ func NewBTCPayService(
 	subSvc *SubscriptionService,
 	eventRepo domain.PaymentEventRepository,
 	transactor domain.Transactor,
+	webhookEvents *prometheus.CounterVec,
 	logger zerolog.Logger,
 ) *BTCPayService {
+	var counter webhookOutcomeCounter
+	if webhookEvents != nil {
+		counter = webhookEvents
+	}
 	return &BTCPayService{
 		baseURL:       strings.TrimRight(cfg.URL, "/"),
 		apiKey:        cfg.APIKey,
@@ -92,7 +105,17 @@ func NewBTCPayService(
 		eventRepo:     eventRepo,
 		transactor:    transactor,
 		logger:        logger.With().Str("component", "btcpay").Logger(),
+		webhookEvents: counter,
 	}
+}
+
+// recordOutcome mirrors StripeService.recordOutcome — see the rationale
+// note there for why this is NOT a defer.
+func (s *BTCPayService) recordOutcome(status string) {
+	if s.webhookEvents == nil {
+		return
+	}
+	s.webhookEvents.WithLabelValues(btcpayProvider, status).Inc()
 }
 
 // btcpayInvoiceCreate is the request body for POST .../invoices. The fields
@@ -196,11 +219,13 @@ func (s *BTCPayService) CreateInvoice(ctx context.Context, userID uuid.UUID, pla
 // pattern as Stripe.
 func (s *BTCPayService) HandleWebhook(ctx context.Context, payload []byte, sigHeader string) error {
 	if err := s.verifyHMAC(payload, sigHeader); err != nil {
+		s.recordOutcome("error")
 		return err // already wraps ErrWebhookSignature
 	}
 
 	var evt btcpayWebhookPayload
 	if err := json.Unmarshal(payload, &evt); err != nil {
+		s.recordOutcome("error")
 		return fmt.Errorf("btcpay: unmarshal webhook: %w", err)
 	}
 
@@ -208,15 +233,18 @@ func (s *BTCPayService) HandleWebhook(ctx context.Context, payload []byte, sigHe
 		// InvoiceCreated, InvoiceProcessing, InvoiceExpired, InvoiceInvalid,
 		// InvoicePaymentSettled (per-payment), InvoiceReceivedPayment — none
 		// of those should grant a subscription. Settlement is the gate.
+		// Not counted: we don't subscribe to them and they aren't actionable.
 		return nil
 	}
 
 	inv, err := s.fetchInvoice(ctx, evt.InvoiceID)
 	if err != nil {
+		s.recordOutcome("error")
 		return fmt.Errorf("btcpay: fetch invoice %s: %w", evt.InvoiceID, err)
 	}
 	userID, planID, err := extractBTCPayMetadata(inv.Metadata)
 	if err != nil {
+		s.recordOutcome("error")
 		s.logger.Error().Str("invoice_id", evt.InvoiceID).Err(err).Msg("invalid metadata")
 		return fmt.Errorf("btcpay: extract metadata: %w", err)
 	}
@@ -227,7 +255,8 @@ func (s *BTCPayService) HandleWebhook(ctx context.Context, payload []byte, sigHe
 		Str("plan_id", planID).
 		Msg("processing InvoiceSettled")
 
-	return s.transactor.WithTx(ctx, func(txCtx context.Context) error {
+	outcome := "error"
+	txErr := s.transactor.WithTx(ctx, func(txCtx context.Context) error {
 		recErr := s.eventRepo.Record(txCtx, &domain.PaymentEvent{
 			Provider: btcpayProvider,
 			EventID:  evt.InvoiceID,
@@ -236,6 +265,7 @@ func (s *BTCPayService) HandleWebhook(ctx context.Context, payload []byte, sigHe
 		})
 		if errors.Is(recErr, domain.ErrAlreadyExists) {
 			s.logger.Info().Str("invoice_id", evt.InvoiceID).Msg("duplicate webhook, no-op")
+			outcome = "duplicate"
 			return nil
 		}
 		if recErr != nil {
@@ -244,8 +274,11 @@ func (s *BTCPayService) HandleWebhook(ctx context.Context, payload []byte, sigHe
 		if _, err := s.subSvc.CreateFromPayment(txCtx, userID, planID, domain.PaymentProviderBTCPay, evt.InvoiceID); err != nil {
 			return fmt.Errorf("btcpay: create subscription: %w", err)
 		}
+		outcome = "success"
 		return nil
 	})
+	s.recordOutcome(outcome)
+	return txErr
 }
 
 // verifyHMAC checks the BTCPay-Sig header against an HMAC-SHA256 of the

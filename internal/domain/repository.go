@@ -22,6 +22,14 @@ type UserRepository interface {
 	GetByTelegramID(ctx context.Context, telegramID int64) (*User, error)
 	// SoftDelete sets deleted_at to NOW(). Idempotent for already-deleted users.
 	SoftDelete(ctx context.Context, id uuid.UUID) error
+	// ListWithActiveEnd returns non-deleted users with the ends_at of their
+	// active subscription LEFT-joined in (nil when the user has no active
+	// sub). Single SQL query — the obvious "List + per-row GetActiveByUserID"
+	// shape would produce an N+1 on the admin users page.
+	ListWithActiveEnd(ctx context.Context, offset, limit int) ([]UserWithActiveEnd, error)
+	// Count returns the number of non-deleted users. Used by the admin /stats
+	// dashboard's total_users figure.
+	Count(ctx context.Context) (int, error)
 }
 
 // SubscriptionRepository persists and retrieves Subscription records.
@@ -46,6 +54,18 @@ type SubscriptionRepository interface {
 	// ListExpiring returns active subscriptions whose ends_at is before the
 	// given cutoff. Used by the expiry sweeper.
 	ListExpiring(ctx context.Context, before time.Time) ([]*Subscription, error)
+	// List returns subscriptions filtered by status (when non-empty), ordered
+	// by created_at DESC. Used by the admin /admin/subscriptions endpoint;
+	// `limit` is bounded at the handler layer.
+	List(ctx context.Context, status SubscriptionStatus, offset, limit int) ([]*Subscription, error)
+	// CountByStatus returns the number of subscriptions in the given status.
+	// Used by the admin /stats endpoint (active count) and by the gauge
+	// refresher in internal/metrics.
+	CountByStatus(ctx context.Context, status SubscriptionStatus) (int, error)
+	// CountExpiringBetween returns the number of active subscriptions whose
+	// ends_at falls between the supplied timestamps (inclusive). Used by the
+	// admin /stats endpoint ("expiring in 7 days").
+	CountExpiringBetween(ctx context.Context, from, to time.Time) (int, error)
 }
 
 // PromoCodeRepository persists and retrieves PromoCode records and performs
@@ -60,6 +80,15 @@ type PromoCodeRepository interface {
 	// was updated (cap reached or expired). The caller does not need to read
 	// the row first — the predicate is enforced atomically in the database.
 	AtomicIncrement(ctx context.Context, id uuid.UUID) error
+	// List returns all promo codes ordered by created_at DESC. Used by the
+	// admin /admin/promo-codes endpoint; `limit` is bounded at the handler.
+	List(ctx context.Context, offset, limit int) ([]*PromoCode, error)
+	// DeleteIfUnused removes a promo code only when uses_count = 0, using a
+	// predicate-in-DELETE rather than a handler-side check-then-delete (the
+	// latter has a TOCTOU race with concurrent redemptions). Returns
+	// ErrPromoInUse when the code exists but has been redeemed; ErrNotFound
+	// when no row exists for the id at all.
+	DeleteIfUnused(ctx context.Context, id uuid.UUID) error
 }
 
 // ReferralRepository persists and retrieves Referral records.
@@ -97,6 +126,18 @@ type VPNNodeRepository interface {
 	GetByID(ctx context.Context, id uuid.UUID) (*VPNNode, error)
 	// UpdateHealth sets health_status and last_health_check_at.
 	UpdateHealth(ctx context.Context, id uuid.UUID, status HealthStatus, checkedAt time.Time) error
+	// Create inserts a new VPN node row.
+	Create(ctx context.Context, node *VPNNode) error
+	// List returns every VPN node, active or not, ordered by name. The
+	// existing ListActive is kept for provisioning; this one is for admin
+	// tooling that needs the full fleet view including disabled rows.
+	List(ctx context.Context) ([]*VPNNode, error)
+	// SetActive flips is_active for the supplied node.
+	SetActive(ctx context.Context, id uuid.UUID, active bool) error
+	// DeleteIfInactive removes the node only when is_active = false, using a
+	// predicate-in-DELETE. Returns ErrNodeActive when the row exists but is
+	// active; ErrNotFound when no row exists for the supplied id.
+	DeleteIfInactive(ctx context.Context, id uuid.UUID) error
 }
 
 // PaymentEventRepository persists processed-webhook records. The unique

@@ -1,0 +1,19 @@
+# Prometheus scrape config for the local dev stack.
+#
+# The 'admin' target points at cmd/admin's /metrics endpoint inside the
+# vpn-net bridge network (DNS resolves the service name). Host-run admin
+# binaries are reachable via host.docker.internal:8080 on Docker Desktop;
+# adjust the target when running cmd/admin outside the compose stack.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: vpn-admin
+    static_configs:
+      - targets:
+          - admin:8080
+          - host.docker.internal:8080
+        labels:
+          service: admin

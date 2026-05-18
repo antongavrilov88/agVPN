@@ -108,3 +108,38 @@ func TestProvisionUser_NoActiveNodes(t *testing.T) {
 		t.Errorf("want ErrNoActiveNode, got %v", err)
 	}
 }
+
+// TestPingNode_DelegatesToTransport: success path — the wrapper passes the
+// URL through to TransportClient.Ping and returns nil on success.
+func TestPingNode_DelegatesToTransport(t *testing.T) {
+	tc := &mocks.TransportClientMock{}
+	var gotURL string
+	tc.PingFn = func(_ context.Context, nodeURL string) error {
+		gotURL = nodeURL
+		return nil
+	}
+	svc := NewProvisioningService(&mocks.VPNNodeRepository{}, &mocks.VPNAccountRepository{}, tc, zerolog.Nop())
+	if err := svc.PingNode(context.Background(), "http://node1"); err != nil {
+		t.Fatalf("PingNode: %v", err)
+	}
+	if gotURL != "http://node1" {
+		t.Errorf("nodeURL: got %q, want %q", gotURL, "http://node1")
+	}
+}
+
+// TestPingNode_WrapsError: failure path — the underlying transport error is
+// wrapped with the "provisioning: ping node: " prefix so callers see who
+// raised the failure.
+func TestPingNode_WrapsError(t *testing.T) {
+	tc := &mocks.TransportClientMock{}
+	wantErr := fmt.Errorf("network unreachable")
+	tc.PingFn = func(context.Context, string) error { return wantErr }
+	svc := NewProvisioningService(&mocks.VPNNodeRepository{}, &mocks.VPNAccountRepository{}, tc, zerolog.Nop())
+	err := svc.PingNode(context.Background(), "http://node1")
+	if err == nil {
+		t.Fatal("PingNode: expected error, got nil")
+	}
+	if !errors.Is(err, wantErr) {
+		t.Errorf("error chain does not include underlying: %v", err)
+	}
+}

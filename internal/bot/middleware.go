@@ -18,6 +18,13 @@
 // HandlerFunc. To abort the chain, return nil WITHOUT calling next(c).
 // There is no Stop helper — the spec explicitly calls this out because
 // the original draft assumed a v2-style abort API that no longer exists.
+//
+// Metrics are deliberately NOT a fourth middleware. Telebot resolves
+// handler identity AFTER the middleware chain (the dispatcher picks the
+// handler from the route table), so a middleware sees telebot.Context
+// but not the handler name. The duration histogram needs the handler
+// label, so instrumentation lives at the b.Handle(...) registration site
+// via the withMetrics helper in bot.go (Step 7 design note).
 package bot
 
 import (

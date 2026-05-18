@@ -20,6 +20,7 @@ import (
 
 	"github.com/antongavrilov88/vpn-service/internal/billing"
 	"github.com/antongavrilov88/vpn-service/internal/domain"
+	"github.com/antongavrilov88/vpn-service/internal/metrics"
 )
 
 // expirySource is the subset of SubscriptionService the checker needs.
@@ -42,18 +43,23 @@ const (
 
 // ExpiryChecker drives the expiry sweep on a ticker.
 type ExpiryChecker struct {
-	subSvc expirySource
-	logger zerolog.Logger
-	done   chan struct{}
-	wg     sync.WaitGroup
+	subSvc  expirySource
+	metrics *metrics.Metrics // nil-safe; tests pass nil to skip recording
+	logger  zerolog.Logger
+	done    chan struct{}
+	wg      sync.WaitGroup
 }
 
 // NewExpiryChecker wires an ExpiryChecker over a SubscriptionService.
-func NewExpiryChecker(subSvc *billing.SubscriptionService, logger zerolog.Logger) *ExpiryChecker {
+// metrics may be nil — useful in tests where the instrumentation outputs
+// aren't being asserted on. Production wiring (cmd/worker/main.go) always
+// passes a non-nil *metrics.Metrics.
+func NewExpiryChecker(subSvc *billing.SubscriptionService, m *metrics.Metrics, logger zerolog.Logger) *ExpiryChecker {
 	return &ExpiryChecker{
-		subSvc: subSvc,
-		logger: logger.With().Str("component", "worker.expiry").Logger(),
-		done:   make(chan struct{}),
+		subSvc:  subSvc,
+		metrics: m,
+		logger:  logger.With().Str("component", "worker.expiry").Logger(),
+		done:    make(chan struct{}),
 	}
 }
 
@@ -75,10 +81,17 @@ func (w *ExpiryChecker) Stop() {
 
 // runOnce executes a single sweep. Factored out so tests can drive a single
 // iteration deterministically (no ticker) and assert on per-row behaviour.
+//
+// The status counter is incremented after the work completes — never via a
+// defer, per the Step 7 instrumentation note: a panic mid-tick must NOT be
+// counted as either success or error, since the result is undefined.
 func (w *ExpiryChecker) runOnce(ctx context.Context) {
 	subs, err := w.subSvc.ListExpiring(ctx, time.Now().UTC())
 	if err != nil {
 		w.logger.Error().Err(err).Msg("list expiring subscriptions")
+		if w.metrics != nil {
+			w.metrics.ExpiryCheckerRuns.WithLabelValues("error").Inc()
+		}
 		return
 	}
 	for _, sub := range subs {
@@ -94,5 +107,8 @@ func (w *ExpiryChecker) runOnce(ctx context.Context) {
 			continue
 		}
 		w.logger.Info().Str("sub_id", sub.ID.String()).Msg("expired subscription")
+	}
+	if w.metrics != nil {
+		w.metrics.ExpiryCheckerRuns.WithLabelValues("success").Inc()
 	}
 }

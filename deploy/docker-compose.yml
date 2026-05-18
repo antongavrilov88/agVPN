@@ -54,6 +54,37 @@ services:
     networks:
       - vpn-net
 
+  # Prometheus scrapes /metrics from cmd/admin (and, in a future step, from
+  # the bot and worker binaries when those are containerised). The scrape
+  # endpoint is intentionally unauthenticated; keep it inside vpn-net.
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: vpn-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - vpn-net
+
+  # Grafana for human-friendly dashboards on top of Prometheus. Default
+  # admin password is intentionally weak for local dev — production
+  # deployment should override GF_SECURITY_ADMIN_PASSWORD.
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: vpn-grafana
+    restart: unless-stopped
+    volumes:
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    networks:
+      - vpn-net
+
   # The bot, worker, and admin services run on the host today via
   # `make build && ./bin/<binary>`. The env variables below are documented
   # for a future container stanza that would mount them via env_file: ../.env.
@@ -76,6 +107,8 @@ volumes:
   redis-data:
   marzban-data:
   marzban-certs:
+  prometheus-data:
+  grafana-data:
 
 networks:
   vpn-net:
