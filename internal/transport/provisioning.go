@@ -179,6 +179,21 @@ func (s *ProvisioningService) ExtendUser(
 	return nil
 }
 
+// PingNode probes a Marzban panel for reachability via TransportClient.Ping.
+//
+// This wrapper exists solely so callers outside this package — the admin API
+// "add node" handler and the health-checker worker — can drive a Ping without
+// holding domain.TransportClient directly. That preserves the AGENTS.md
+// invariant: ProvisioningService is the only type holding both a domain
+// repository AND the TransportClient. Adding the Ping seam here keeps the
+// transport blast radius bounded to this one file.
+func (s *ProvisioningService) PingNode(ctx context.Context, marzbanURL string) error {
+	if err := s.transport.Ping(ctx, marzbanURL); err != nil {
+		return fmt.Errorf("provisioning: ping node: %w", err)
+	}
+	return nil
+}
+
 // GetSubscriptionURLs returns the subscription URLs for every active
 // account the user owns. These are the URLs the end user pastes into
 // their VPN client (v2rayNG, Hiddify, etc.). Returns an empty slice if

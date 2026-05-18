@@ -85,6 +85,12 @@ type AdminConfig struct {
 	Port                int    `env:"ADMIN_PORT" env-default:"8080"`
 	BotUsername         string `env:"TELEGRAM_BOT_USERNAME" env-required:"true"`
 	BTCPayWebhookSecret string `env:"BTCPAY_WEBHOOK_SECRET" env-required:"true"`
+	// APIKey is the Bearer token that gates /admin/* routes. Empty means
+	// "no admin API available" — RequireAPIKey panics at construction in
+	// that case, fail-fast over silently exposing the API. Required because
+	// the alternative is operators forgetting to set it and the API ending
+	// up publicly reachable.
+	APIKey string `env:"ADMIN_API_KEY" env-required:"true"`
 }
 
 // MustLoad reads configuration from the environment and panics with a clear

@@ -12,12 +12,15 @@ import (
 
 // SubscriptionRepository is a hand-written mock of domain.SubscriptionRepository.
 type SubscriptionRepository struct {
-	CreateFn            func(ctx context.Context, sub *domain.Subscription) error
-	GetActiveByUserIDFn func(ctx context.Context, userID uuid.UUID) (*domain.Subscription, error)
-	GetByIDFn           func(ctx context.Context, id uuid.UUID) (*domain.Subscription, error)
-	UpdateStatusFn      func(ctx context.Context, id uuid.UUID, status domain.SubscriptionStatus, version int) error
-	ExtendEndsAtFn      func(ctx context.Context, id uuid.UUID, newEndsAt time.Time, version int) error
-	ListExpiringFn      func(ctx context.Context, before time.Time) ([]*domain.Subscription, error)
+	CreateFn               func(ctx context.Context, sub *domain.Subscription) error
+	GetActiveByUserIDFn    func(ctx context.Context, userID uuid.UUID) (*domain.Subscription, error)
+	GetByIDFn              func(ctx context.Context, id uuid.UUID) (*domain.Subscription, error)
+	UpdateStatusFn         func(ctx context.Context, id uuid.UUID, status domain.SubscriptionStatus, version int) error
+	ExtendEndsAtFn         func(ctx context.Context, id uuid.UUID, newEndsAt time.Time, version int) error
+	ListExpiringFn         func(ctx context.Context, before time.Time) ([]*domain.Subscription, error)
+	ListFn                 func(ctx context.Context, status domain.SubscriptionStatus, offset, limit int) ([]*domain.Subscription, error)
+	CountByStatusFn        func(ctx context.Context, status domain.SubscriptionStatus) (int, error)
+	CountExpiringBetweenFn func(ctx context.Context, from, to time.Time) (int, error)
 }
 
 var _ domain.SubscriptionRepository = (*SubscriptionRepository)(nil)
@@ -78,4 +81,32 @@ func (m *SubscriptionRepository) ListExpiring(ctx context.Context, before time.T
 		return nil, nil
 	}
 	return m.ListExpiringFn(ctx, before)
+}
+
+// List invokes ListFn or returns (nil, nil) if unset.
+func (m *SubscriptionRepository) List(
+	ctx context.Context,
+	status domain.SubscriptionStatus,
+	offset, limit int,
+) ([]*domain.Subscription, error) {
+	if m.ListFn == nil {
+		return nil, nil
+	}
+	return m.ListFn(ctx, status, offset, limit)
+}
+
+// CountByStatus invokes CountByStatusFn or returns (0, nil) if unset.
+func (m *SubscriptionRepository) CountByStatus(ctx context.Context, status domain.SubscriptionStatus) (int, error) {
+	if m.CountByStatusFn == nil {
+		return 0, nil
+	}
+	return m.CountByStatusFn(ctx, status)
+}
+
+// CountExpiringBetween invokes CountExpiringBetweenFn or returns (0, nil) if unset.
+func (m *SubscriptionRepository) CountExpiringBetween(ctx context.Context, from, to time.Time) (int, error) {
+	if m.CountExpiringBetweenFn == nil {
+		return 0, nil
+	}
+	return m.CountExpiringBetweenFn(ctx, from, to)
 }

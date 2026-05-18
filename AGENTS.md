@@ -44,9 +44,11 @@ internal/
   identity/    User lifecycle, Telegram ↔ internal-UUID mapping
   billing/     Subscriptions, plans, Stripe + BTCPay integrations
   promotions/  Promo codes, referrals, referral rewards
-  transport/   HTTP edge: webhooks (Stripe, BTCPay), health, admin API
+  transport/   Panel client (Marzban) + ProvisioningService (the only repo+transport seam)
+  admin/       Operator HTTP edge: /admin/*, webhooks, /health, /metrics (Step 7)
   bot/         Telegram bot front-end (commands, menus, conversational flows)
   worker/      Background jobs (expiry sweeps, node health checks, reward materialisation)
+  metrics/     Prometheus collectors + SubscriptionGaugeRefresher (Step 7)
   store/       Persistence layer: pgxpool, redis.Client, transactional helpers
 pkg/
   config/      cleanenv-backed config loader (MustLoad, fails fast)
@@ -264,10 +266,40 @@ When you add a new env var: update the struct, update `.env.example`, and add th
 - **Tests use `http.RoundTripper`, NOT `httptest.NewServer`.** The project-wide convention from Step 3 (`marzban_client_test.go`) extends to all client-side HTTP tests in this codebase: localhost binding hangs in some sandboxes. For server-side handler tests (the webhook server), `httptest.NewRecorder` + direct `ServeHTTP` is the equivalent — no listener, no port.
 - **The `defer` state-reset pattern from Step 5 carries over to `HandlePayMethodCallback`.** Reset is at the top of the function, not on the happy path. Early errors mid-handler would otherwise pin the user in `StateAwaitingPayMethod` until the 10-minute TTL.
 
+**Step 7 — DONE.** Admin HTTP API + observability.
+- `internal/admin/` — fourth coordinating tier alongside `transport`/`bot`/`worker`. `AdminHandlers` (users, subscriptions, nodes, promo codes, stats), `RequireAPIKey` middleware (constant-time Bearer compare, panic on empty key), `requestLogger`, the unified router via Go 1.22 `http.ServeMux`, and the migrated Stripe + BTCPay webhook receivers.
+- `internal/webhook/` — DELETED. The lifecycle wrap was thin; folded into `cmd/admin/main.go` and `internal/admin/router.go`. Shared helpers (`writeJSON`, `writeError`, `maxBodyBytes`, signature header constants) moved into `internal/admin/`.
+- `internal/metrics/` — `Metrics` struct with scoped `prometheus.NewRegistry()`, `Handler()` (via `promhttp.HandlerFor`), and `SubscriptionGaugeRefresher` (its own 30s ticker, not piggybacking on `ExpiryChecker`).
+- `internal/worker/health_checker.go` — third worker joining `ExpiryChecker` and `ReferralCron`. 60s ticker, no jitter, symmetric 3-tick flap-suppression for healthy↔down transitions. Goes through `provSvc.PingNode` (not `TransportClient` directly).
+- `internal/transport/provisioning.go` — added `PingNode(ctx, marzbanURL) error`. This is the ONLY way for admin/worker code to reach `TransportClient.Ping`; it preserves the "ProvisioningService is the only type holding repo+transport" invariant.
+- `internal/billing/service.go` — added `Grant(userID, days, reason)` and `Cancel(userID)`. `Grant` writes `PaymentRef = "admin:grant:"+reason` and does NOT fire the milestone callback (admin grants are not "paid"). `Cancel` is idempotent (nil on no active sub) so the user-delete flow doesn't need to special-case "never subscribed".
+- Repository additions (interface + pgx impl + mock): `UserRepository.{ListWithActiveEnd, Count}` (single LEFT JOIN avoids N+1), `SubscriptionRepository.{List, CountByStatus, CountExpiringBetween}`, `PromoCodeRepository.{List, DeleteIfUnused}`, `VPNNodeRepository.{Create, List, SetActive, DeleteIfInactive}`.
+- New sentinel errors: `ErrPromoInUse`, `ErrNodeActive`, `ErrGrantInvalid`. New value type: `UserWithActiveEnd`.
+- `pkg/config/config.go` — `AdminConfig.APIKey` (`ADMIN_API_KEY`, `env-required:"true"`); `.env.example` updated.
+- Bot handler metrics: per-route `withMetrics(name, h, m)` wrap at the `b.Handle(...)` registration site in `internal/bot/bot.go`. NOT a fourth middleware — telebot's dispatcher resolves handler identity after the middleware chain (see Step 7 design notes).
+- `deploy/docker-compose.yml` — added `prometheus` (2.51.0) and `grafana` (10.4.0); `deploy/prometheus.yml` ships the scrape config.
+
+**Step 7 — Key design notes (preserve these going forward):**
+- **`internal/admin` is the fourth coordinating tier.** Domain packages (`identity`, `billing`, `promotions`) still don't import each other directly; the admin package composes services and repos to drive operator endpoints. If you find yourself adding a cross-domain import inside `internal/<domain>/`, the right answer is almost always to route through `internal/admin/`, `bot`, `worker`, or `transport`.
+- **Unified router pattern.** `internal/webhook` is deleted; webhooks + admin + health + metrics all live behind one `http.ServeMux` in `internal/admin/router.go`. Auth split is route-pattern-driven (`/admin/*` requires `RequireAPIKey`; everything else is public, with webhooks self-authenticating via payload signature). Don't add an unauthenticated `/admin/*` route by mistake — every admin row in `NewRouter` goes through `adminMW`.
+- **`ProvisioningService.PingNode` is the ONLY way to call `TransportClient.Ping` from outside the worker/provisioning code.** If you're tempted to inject `TransportClient` into `AdminHandlers` or a worker, add another wrapper method on `ProvisioningService` instead. This is what keeps the transport blast radius local.
+- **Custom Prometheus registry, never the global default.** `prometheus.NewRegistry()` — NOT `prometheus.MustRegister` on the package-global default registry. The default global auto-registers Go runtime collectors (`go_goroutines`, `go_memstats_*`); those pollute test snapshots and make `TestMetrics_WebhookEventCounter` brittle. `TestMetrics_CustomRegistry_NoRuntimeCollectors` fails if anyone "fixes" this back to the default.
+- **Bot handler metrics live at the registration site (`internal/bot/bot.go`), not in middleware.** Telebot's dispatcher resolves handler identity AFTER the middleware chain; instrumenting in middleware would lose the handler label. The `withMetrics(name, h, m)` helper is wrapped at every `b.Handle(...)` call site so the label is statically known.
+- **`HealthChecker` symmetric 3-tick thresholds + in-memory counter caveat.** Three consecutive failures flip healthy→down; three consecutive successes flip down→healthy. The flap counters are per-process and reset on worker restart (acceptable — restart noise is far less common than steady state). The transition writes go through `VPNNodeRepository.UpdateHealth`; the live observation gauge (`NodeHealthStatus`) is updated EVERY tick regardless of threshold so dashboards reflect the latest probe, not just persisted state.
+- **All panels in the Marzban fleet share `cfg.Marzban.Username/Password`.** `ProvisioningService.PingNode` will return success on a panel whose admin credentials differ from the cluster's — because the network path is up — and the first real `CreateUser` to that panel will then `401-after-retry`. Either operators keep credentials in sync, or a future step adds per-node credentials.
+- **`ActiveSubscriptions` gauge refresh is a dedicated 30s ticker (`internal/metrics/refresher.go`), NOT coupled to `ExpiryChecker`'s hourly sweep.** Tying it to the expiry sweep gives a 60-minute staleness window — too long for a "right now" gauge. The refresher just calls `subRepo.CountByStatus(active)` and sets the gauge.
+- **Predicate-in-UPDATE/DELETE pattern extended.** `PromoCodeRepository.DeleteIfUnused` and `VPNNodeRepository.DeleteIfInactive` follow the same pattern `AtomicIncrement` established in Step 2: the predicate is enforced inside the same SQL statement, so concurrent operations can't both win. Handler-side check-then-delete has a TOCTOU race — don't add that pattern back.
+- **`SubscriptionService.Grant` exists for admin grants, separate from `CreateFromPromo`.** `PaymentRef = "admin:grant:" + reason`; `PlanID = "promo"`; `PaymentProvider = promo`. Does NOT fire the milestone callback (admin grants are not "paid" for the referral program — same rule as `CreateFromPromo`). Synthesising a fake `*PromoCode` to reuse `CreateFromPromo` would couple admin tooling to the promo-redemption shape and store a misleading `PaymentRef`.
+- **`DELETE /admin/users/{id}` cancels the active subscription before soft-deleting.** The `ActiveSubscriptions` gauge is status-based, not deleted-flag-based; without the explicit `subSvc.Cancel`, a deleted user would keep being counted until `ends_at` naturally passes. `Cancel` is idempotent so users with no active sub still get a clean 204.
+- **Webhook outcome counter (`vpn_webhook_events_total`) is incremented INSIDE the billing service**, not at the HTTP layer. Only the service can distinguish "duplicate webhook" (ErrAlreadyExists from `PaymentEventRepository.Record`, swallowed and returned as nil) from "first delivery, processed cleanly". The HTTP layer only sees nil-or-error, so it can't produce the three-way `success|duplicate|error` split alone.
+- **The increment is NOT in a defer.** A panic mid-`HandleWebhook` would leave the outcome undefined; a defer would record one bucket erroneously. Workers follow the same rule.
+- **New node defaults: `IsActive=false, HealthStatus=Healthy`.** A successful `PingNode` before `Create` proves the URL is reachable; defaulting to inactive forces the operator to explicitly `PUT /admin/nodes/{id}/active` after they've confirmed the panel is otherwise sane. Avoids "Ping succeeded but the panel is misconfigured" from poisoning the active fleet.
+- **`/metrics` is unauthenticated by design.** Prometheus in-cluster scrapers can't carry a Bearer token. Restrict at the network layer (compose network, firewall, k8s NetworkPolicy) — never at the application layer.
+
 **Not yet built** (likely the order of upcoming steps):
-1. Health-checker worker — `TransportClient.Ping` → `VPNNodeRepository.UpdateHealth`. Same ticker shape as ExpiryChecker.
-2. Admin API — operator endpoints behind auth middleware on the existing `cmd/admin` HTTP server.
-3. Observability — metrics (Prometheus), tracing, structured logs at the edges.
+1. Per-node Marzban credentials — today the entire fleet shares one username/password.
+2. Operator UI (web) on top of the admin API.
+3. Distributed tracing (OpenTelemetry, exported alongside metrics).
 
 When picking up a new task, read this file plus the relevant `internal/<bounded-context>/doc.go`, then look at the latest migration to understand the current schema state.
 

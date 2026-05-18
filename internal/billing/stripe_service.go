@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
 	"github.com/stripe/stripe-go/v82"
 	"github.com/stripe/stripe-go/v82/checkout/session"
@@ -63,6 +64,14 @@ type subscriptionCreator interface {
 	CreateFromPayment(ctx context.Context, userID uuid.UUID, planID string, provider domain.PaymentProvider, paymentRef string) (*domain.Subscription, error)
 }
 
+// webhookOutcomeCounter is the metric-counter seam StripeService and
+// BTCPayService both write through. Holding it as an interface (not the
+// concrete prometheus type) keeps test wiring simple: tests pass nil, and
+// the increment site short-circuits cleanly.
+type webhookOutcomeCounter interface {
+	WithLabelValues(lvs ...string) prometheus.Counter
+}
+
 // StripeService owns Stripe Checkout creation and webhook ingestion.
 type StripeService struct {
 	secretKey     string
@@ -72,6 +81,9 @@ type StripeService struct {
 	eventRepo     domain.PaymentEventRepository
 	transactor    domain.Transactor
 	logger        zerolog.Logger
+	// webhookEvents may be nil in tests; production wires the
+	// *metrics.Metrics.WebhookEvents CounterVec.
+	webhookEvents webhookOutcomeCounter
 
 	createSession stripeSessionCreator
 	verifyEvent   stripeEventVerifier
@@ -80,15 +92,24 @@ type StripeService struct {
 // NewStripeService wires a StripeService. The Stripe SDK uses a package-level
 // API key, so we set it here at construction time — services that share the
 // process all talk to the same Stripe account.
+//
+// webhookEvents is allowed to be nil so tests can skip the metrics surface;
+// production callers MUST pass m.WebhookEvents so success / duplicate /
+// error are distinguishable by label.
 func NewStripeService(
 	cfg config.StripeConfig,
 	botUsername string,
 	subSvc *SubscriptionService,
 	eventRepo domain.PaymentEventRepository,
 	transactor domain.Transactor,
+	webhookEvents *prometheus.CounterVec,
 	logger zerolog.Logger,
 ) *StripeService {
 	stripe.Key = cfg.SecretKey
+	var counter webhookOutcomeCounter
+	if webhookEvents != nil {
+		counter = webhookEvents
+	}
 	return &StripeService{
 		secretKey:     cfg.SecretKey,
 		webhookSecret: cfg.WebhookSecret,
@@ -97,9 +118,21 @@ func NewStripeService(
 		eventRepo:     eventRepo,
 		transactor:    transactor,
 		logger:        logger.With().Str("component", "stripe").Logger(),
+		webhookEvents: counter,
 		createSession: session.New,
 		verifyEvent:   webhook.ConstructEvent,
 	}
+}
+
+// recordOutcome increments the WebhookEvents counter at the given status.
+// Skips when no counter was injected (test wiring with nil). NOT a defer —
+// per the Step 7 instrumentation note, a panic mid-flow must not be
+// counted as success or error.
+func (s *StripeService) recordOutcome(status string) {
+	if s.webhookEvents == nil {
+		return
+	}
+	s.webhookEvents.WithLabelValues(stripeProvider, status).Inc()
 }
 
 // CreateCheckoutSession returns the Stripe-hosted checkout URL for a plan.
@@ -154,6 +187,7 @@ func (s *StripeService) CreateCheckoutSession(_ context.Context, userID uuid.UUI
 func (s *StripeService) HandleWebhook(ctx context.Context, payload []byte, signature string) error {
 	event, err := s.verifyEvent(payload, signature, s.webhookSecret)
 	if err != nil {
+		s.recordOutcome("error")
 		// Wrap, don't replace — debugging needs the underlying message,
 		// caller branches on errors.Is(..., ErrWebhookSignature).
 		return fmt.Errorf("stripe: verify signature: %w: %v", domain.ErrWebhookSignature, err)
@@ -161,17 +195,21 @@ func (s *StripeService) HandleWebhook(ctx context.Context, payload []byte, signa
 
 	if string(event.Type) != stripeCheckoutCompleted {
 		// All other event types are ignored — Stripe fires many we don't
-		// subscribe to. Returning nil makes them 200 OK no-ops.
+		// subscribe to. Returning nil makes them 200 OK no-ops. NOT
+		// recorded as success because nothing was processed — events we
+		// don't subscribe to aren't actionable for an operator.
 		return nil
 	}
 
 	var sess stripe.CheckoutSession
 	if err := json.Unmarshal(event.Data.Raw, &sess); err != nil {
+		s.recordOutcome("error")
 		return fmt.Errorf("stripe: unmarshal checkout session: %w", err)
 	}
 
 	userID, planID, err := extractStripeMetadata(sess.Metadata)
 	if err != nil {
+		s.recordOutcome("error")
 		// Missing/malformed metadata is a hard error, NOT idempotent-success.
 		// Returning nil here would tell Stripe "all good" while we silently
 		// drop a payment. 500 makes Stripe retry; an operator alarms on the
@@ -187,7 +225,11 @@ func (s *StripeService) HandleWebhook(ctx context.Context, payload []byte, signa
 		Str("plan_id", planID).
 		Msg("processing checkout.session.completed")
 
-	return s.transactor.WithTx(ctx, func(txCtx context.Context) error {
+	// outcome captures the status to record AFTER the tx completes (or
+	// errors). Per the instrumentation note, we record explicitly at the
+	// end, not via defer — a panic during the tx must not be counted.
+	outcome := "error"
+	txErr := s.transactor.WithTx(ctx, func(txCtx context.Context) error {
 		recErr := s.eventRepo.Record(txCtx, &domain.PaymentEvent{
 			Provider: stripeProvider,
 			EventID:  sess.ID,
@@ -198,6 +240,7 @@ func (s *StripeService) HandleWebhook(ctx context.Context, payload []byte, signa
 			// Duplicate webhook — someone else already processed this
 			// session. Idempotent no-op, NOT an error.
 			s.logger.Info().Str("session_id", sess.ID).Msg("duplicate webhook, no-op")
+			outcome = "duplicate"
 			return nil
 		}
 		if recErr != nil {
@@ -209,8 +252,11 @@ func (s *StripeService) HandleWebhook(ctx context.Context, payload []byte, signa
 			// the whole flow cleanly because no event row was committed.
 			return fmt.Errorf("stripe: create subscription: %w", err)
 		}
+		outcome = "success"
 		return nil
 	})
+	s.recordOutcome(outcome)
+	return txErr
 }
 
 // extractStripeMetadata pulls user_id (UUID) and plan_id from a Stripe

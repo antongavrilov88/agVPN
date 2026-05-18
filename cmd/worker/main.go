@@ -18,6 +18,7 @@ import (
 	"syscall"
 
 	"github.com/antongavrilov88/vpn-service/internal/billing"
+	"github.com/antongavrilov88/vpn-service/internal/metrics"
 	"github.com/antongavrilov88/vpn-service/internal/promotions"
 	"github.com/antongavrilov88/vpn-service/internal/store"
 	"github.com/antongavrilov88/vpn-service/internal/transport"
@@ -60,19 +61,29 @@ func main() {
 	subs := billing.NewSubscriptionService(subRepo, provisioning, referralRepo, rewardRepo, nil, transactor, zl)
 	referrals := promotions.NewReferralService(referralRepo, rewardRepo, subRepo, transactor, zl)
 
-	expiry := worker.NewExpiryChecker(subs, zl)
-	cron := worker.NewReferralCron(referrals, zl)
+	// Metrics live in the worker process too so HealthChecker can update
+	// vpn_node_health_status and each worker can increment its *_runs_total
+	// counter. The worker does NOT expose /metrics — cmd/admin serves it.
+	// Cross-process scraping of worker metrics is a Future Step concern.
+	m := metrics.New()
+
+	expiry := worker.NewExpiryChecker(subs, m, zl)
+	cron := worker.NewReferralCron(referrals, m, zl)
+	health := worker.NewHealthChecker(nodeRepo, provisioning, m, zl)
 
 	expiry.Start()
 	cron.Start()
+	health.Start()
 	log.Info("workers started")
 
 	<-ctx.Done()
 	log.Info("shutdown signal received, stopping workers")
 
-	// Stop in REVERSE order: referral cron first (light work), expiry
-	// checker second (may have in-flight items per tick — give it the
-	// longer drain window between the two Stop calls).
+	// Stop order: cron first (light), then expiry (may have in-flight
+	// items per tick), then health last — health has the shortest per-tick
+	// work and finishes quickly, so giving it the tail of the drain window
+	// minimises shutdown wall-time.
 	cron.Stop()
 	expiry.Stop()
+	health.Stop()
 }

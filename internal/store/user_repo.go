@@ -111,3 +111,47 @@ func (r *userRepository) SoftDelete(ctx context.Context, id uuid.UUID) error {
 	}
 	return nil
 }
+
+// ListWithActiveEnd projects users + their currently-active ends_at via a
+// single LEFT JOIN against subscriptions. The join predicate filters on
+// status='active' AND ends_at > NOW() so a user with only expired or
+// cancelled subs returns NULL for active_ends_at.
+//
+// The pgx scan target is domain.UserWithActiveEnd (embeds User, adds
+// ActiveEndsAt *time.Time). The SELECT column order matches the embedded
+// User's db tags plus the trailing active_ends_at — RowToStructByName uses
+// names, not positions, but we keep the order readable.
+func (r *userRepository) ListWithActiveEnd(ctx context.Context, offset, limit int) ([]domain.UserWithActiveEnd, error) {
+	const q = `
+		SELECT u.id, u.telegram_id, COALESCE(u.username, '') AS username,
+		       u.created_at, u.updated_at, u.deleted_at,
+		       s.ends_at AS active_ends_at
+		FROM users u
+		LEFT JOIN subscriptions s
+		  ON s.user_id = u.id
+		 AND s.status = 'active'
+		 AND s.ends_at > NOW()
+		WHERE u.deleted_at IS NULL
+		ORDER BY u.created_at DESC
+		OFFSET $1 LIMIT $2
+	`
+	rows, err := r.q(ctx).Query(ctx, q, offset, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: query users with active end: %w", err)
+	}
+	users, err := pgx.CollectRows(rows, pgx.RowToStructByName[domain.UserWithActiveEnd])
+	if err != nil {
+		return nil, fmt.Errorf("store: scan users with active end: %w", err)
+	}
+	return users, nil
+}
+
+// Count returns the number of non-deleted users.
+func (r *userRepository) Count(ctx context.Context) (int, error) {
+	const q = `SELECT COUNT(*) FROM users WHERE deleted_at IS NULL`
+	var n int
+	if err := r.q(ctx).QueryRow(ctx, q).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count users: %w", err)
+	}
+	return n, nil
+}

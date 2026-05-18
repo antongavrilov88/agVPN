@@ -106,3 +106,53 @@ func (r *promoCodeRepository) AtomicIncrement(ctx context.Context, id uuid.UUID)
 	}
 	return nil
 }
+
+// List returns promo codes ordered most-recent-first for the admin dashboard.
+func (r *promoCodeRepository) List(ctx context.Context, offset, limit int) ([]*domain.PromoCode, error) {
+	rows, err := r.q(ctx).Query(ctx,
+		promoCodeSelect+`ORDER BY created_at DESC OFFSET $1 LIMIT $2`,
+		offset, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: query promo codes list: %w", err)
+	}
+	codes, err := pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[domain.PromoCode])
+	if err != nil {
+		return nil, fmt.Errorf("store: scan promo codes list: %w", err)
+	}
+	return codes, nil
+}
+
+// DeleteIfUnused removes the row only when uses_count = 0. The predicate runs
+// inside the DELETE so a concurrent AtomicIncrement either commits before us
+// (we see 0 rows affected → ErrPromoInUse) or commits after us (it sees no
+// matching row → ErrPromoExhausted). Either way exactly one operation wins —
+// the same race-safety story as AtomicIncrement, just for the delete side.
+//
+// Returns:
+//   - nil               on a successful delete,
+//   - ErrPromoInUse     when the row exists but uses_count > 0,
+//   - ErrNotFound       when no row exists for the supplied id.
+func (r *promoCodeRepository) DeleteIfUnused(ctx context.Context, id uuid.UUID) error {
+	const delQ = `DELETE FROM promo_codes WHERE id = $1 AND uses_count = 0`
+	tag, err := r.q(ctx).Exec(ctx, delQ, id)
+	if err != nil {
+		return fmt.Errorf("store: delete promo code if unused: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+	// Zero rows affected — disambiguate ErrNotFound from ErrPromoInUse with a
+	// single follow-up existence check. We accept that this leaks a small
+	// window where a concurrent insert could materialise the row, but that
+	// can only happen if id is reused — which would be a separate bug.
+	const existsQ = `SELECT 1 FROM promo_codes WHERE id = $1`
+	var dummy int
+	if err := r.q(ctx).QueryRow(ctx, existsQ, id).Scan(&dummy); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrNotFound
+		}
+		return fmt.Errorf("store: probe promo code existence: %w", err)
+	}
+	return domain.ErrPromoInUse
+}

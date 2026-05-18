@@ -24,11 +24,13 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 	telebot "gopkg.in/telebot.v3"
 
 	"github.com/antongavrilov88/vpn-service/internal/identity"
+	"github.com/antongavrilov88/vpn-service/internal/metrics"
 	"github.com/antongavrilov88/vpn-service/pkg/config"
 )
 
@@ -48,6 +50,26 @@ type Bot struct {
 	logger   zerolog.Logger
 }
 
+// withMetrics decorates a telebot.HandlerFunc with a duration histogram
+// observation labelled by handler name. Per the Step 7 design note, bot
+// instrumentation MUST live at the registration site — telebot's
+// dispatcher resolves handler identity AFTER the middleware chain, so a
+// fourth middleware can't see which handler will run. Wrapping at the
+// b.Handle(...) call site fixes the label statically.
+//
+// m may be nil (test wiring); the closure shortcuts in that case so the
+// per-call overhead is one nil-check.
+func withMetrics(name string, h telebot.HandlerFunc, m *metrics.Metrics) telebot.HandlerFunc {
+	if m == nil {
+		return h
+	}
+	return func(c telebot.Context) error {
+		timer := prometheus.NewTimer(m.BotHandlerDuration.WithLabelValues(name))
+		defer timer.ObserveDuration()
+		return h(c)
+	}
+}
+
 // New constructs a fully wired Bot. The supplied *Handlers carries every
 // service the routes need; rdb is used by RateLimit (the bot's own state
 // already has its own client via *StateStore, which is part of *Handlers).
@@ -56,6 +78,7 @@ func New(
 	userSvc *identity.UserService,
 	h *Handlers,
 	rdb *redis.Client,
+	m *metrics.Metrics,
 	logger zerolog.Logger,
 ) (*Bot, error) {
 	poller, err := buildPoller(cfg)
@@ -90,22 +113,22 @@ func New(
 
 	// /start is the only route without AutoRegister — it owns its own
 	// RegisterOrGet so it can bind the referral code on first contact.
-	tbot.Handle("/start", h.HandleStart)
+	tbot.Handle("/start", withMetrics("start", h.HandleStart, m))
 
-	tbot.Handle("/status", h.HandleStatus, autoReg)
-	tbot.Handle("/config", h.HandleMyConfig, autoReg)
-	tbot.Handle("/referral", h.HandleReferral, autoReg)
-	tbot.Handle("/redeem", h.HandleRedeemCode, autoReg)
-	tbot.Handle("/buy", h.HandleBuy, autoReg)
+	tbot.Handle("/status", withMetrics("status", h.HandleStatus, m), autoReg)
+	tbot.Handle("/config", withMetrics("config", h.HandleMyConfig, m), autoReg)
+	tbot.Handle("/referral", withMetrics("referral", h.HandleReferral, m), autoReg)
+	tbot.Handle("/redeem", withMetrics("redeem", h.HandleRedeemCode, m), autoReg)
+	tbot.Handle("/buy", withMetrics("buy", h.HandleBuy, m), autoReg)
 
-	tbot.Handle(telebot.OnText, h.HandleTextMessage, autoReg)
+	tbot.Handle(telebot.OnText, withMetrics("text", h.HandleTextMessage, m), autoReg)
 
 	// Callback dispatchers. The "\f<unique>" endpoint matches every button
 	// whose telebot.Btn.Unique field is <unique>; the dispatcher reads
 	// c.Callback().Data to pick which action to run.
-	tbot.Handle("\f"+CallbackUniqueMenu, h.HandleMenuCallback, autoReg)
-	tbot.Handle("\f"+CallbackUniquePlan, h.HandlePlanCallback, autoReg)
-	tbot.Handle("\f"+CallbackUniquePay, h.HandlePayMethodCallback, autoReg)
+	tbot.Handle("\f"+CallbackUniqueMenu, withMetrics("cb_menu", h.HandleMenuCallback, m), autoReg)
+	tbot.Handle("\f"+CallbackUniquePlan, withMetrics("cb_plan", h.HandlePlanCallback, m), autoReg)
+	tbot.Handle("\f"+CallbackUniquePay, withMetrics("cb_pay", h.HandlePayMethodCallback, m), autoReg)
 
 	return &Bot{tbot: tbot, handlers: h, logger: componentLogger}, nil
 }

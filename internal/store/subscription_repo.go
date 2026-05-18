@@ -172,3 +172,60 @@ func (r *subscriptionRepository) ListExpiring(ctx context.Context, before time.T
 	}
 	return subs, nil
 }
+
+// List returns subscriptions for the admin dashboard. If status is empty the
+// filter is dropped; otherwise rows are filtered by status. Ordered by
+// created_at DESC so the most recent activity sits at the top.
+func (r *subscriptionRepository) List(
+	ctx context.Context,
+	status domain.SubscriptionStatus,
+	offset, limit int,
+) ([]*domain.Subscription, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if status == "" {
+		rows, err = r.q(ctx).Query(ctx,
+			subscriptionSelect+`ORDER BY created_at DESC OFFSET $1 LIMIT $2`,
+			offset, limit,
+		)
+	} else {
+		rows, err = r.q(ctx).Query(ctx,
+			subscriptionSelect+`WHERE status = $1 ORDER BY created_at DESC OFFSET $2 LIMIT $3`,
+			status, offset, limit,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: query subscriptions list: %w", err)
+	}
+	subs, err := pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[domain.Subscription])
+	if err != nil {
+		return nil, fmt.Errorf("store: scan subscriptions list: %w", err)
+	}
+	return subs, nil
+}
+
+// CountByStatus returns the number of subscriptions in the given status.
+func (r *subscriptionRepository) CountByStatus(ctx context.Context, status domain.SubscriptionStatus) (int, error) {
+	const q = `SELECT COUNT(*) FROM subscriptions WHERE status = $1`
+	var n int
+	if err := r.q(ctx).QueryRow(ctx, q, status).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count subscriptions by status: %w", err)
+	}
+	return n, nil
+}
+
+// CountExpiringBetween returns the number of active subscriptions whose
+// ends_at falls between from and to (inclusive on both ends).
+func (r *subscriptionRepository) CountExpiringBetween(ctx context.Context, from, to time.Time) (int, error) {
+	const q = `
+		SELECT COUNT(*) FROM subscriptions
+		WHERE status = $1 AND ends_at BETWEEN $2 AND $3
+	`
+	var n int
+	if err := r.q(ctx).QueryRow(ctx, q, domain.SubscriptionStatusActive, from, to).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count expiring between: %w", err)
+	}
+	return n, nil
+}

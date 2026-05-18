@@ -16,6 +16,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/antongavrilov88/vpn-service/internal/metrics"
 	"github.com/antongavrilov88/vpn-service/internal/promotions"
 )
 
@@ -34,15 +35,17 @@ const (
 // ReferralCron drives ReferralService.ProcessRecurring on a daily ticker.
 type ReferralCron struct {
 	referralSvc recurringDriver
+	metrics     *metrics.Metrics // nil-safe; tests may pass nil
 	logger      zerolog.Logger
 	done        chan struct{}
 	wg          sync.WaitGroup
 }
 
 // NewReferralCron wires a ReferralCron over a ReferralService.
-func NewReferralCron(referralSvc *promotions.ReferralService, logger zerolog.Logger) *ReferralCron {
+func NewReferralCron(referralSvc *promotions.ReferralService, m *metrics.Metrics, logger zerolog.Logger) *ReferralCron {
 	return &ReferralCron{
 		referralSvc: referralSvc,
+		metrics:     m,
 		logger:      logger.With().Str("component", "worker.referral").Logger(),
 		done:        make(chan struct{}),
 	}
@@ -69,7 +72,13 @@ func (w *ReferralCron) Stop() {
 func (w *ReferralCron) runOnce(ctx context.Context) {
 	if err := w.referralSvc.ProcessRecurring(ctx); err != nil {
 		w.logger.Error().Err(err).Msg("process recurring referrals")
+		if w.metrics != nil {
+			w.metrics.ReferralCronRuns.WithLabelValues("error").Inc()
+		}
 		return
 	}
 	w.logger.Info().Msg("processed recurring referrals")
+	if w.metrics != nil {
+		w.metrics.ReferralCronRuns.WithLabelValues("success").Inc()
+	}
 }

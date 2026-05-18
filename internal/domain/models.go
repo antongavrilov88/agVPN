@@ -114,6 +114,15 @@ type PaymentEvent struct {
 	ProcessedAt time.Time  `db:"processed_at" json:"processed_at"`
 }
 
+// UserWithActiveEnd is the row shape returned by UserRepository.ListWithActiveEnd:
+// a User plus the ends_at of their currently-active subscription, or nil if
+// they have none. The single-query LEFT JOIN behind it avoids the N+1 that a
+// "List + per-row GetActiveByUserID" would produce on the admin users page.
+type UserWithActiveEnd struct {
+	User
+	ActiveEndsAt *time.Time `db:"active_ends_at" json:"active_ends_at,omitempty"`
+}
+
 // IsActive reports whether the subscription is in the active state and has
 // not yet reached its end timestamp.
 func (s *Subscription) IsActive() bool {

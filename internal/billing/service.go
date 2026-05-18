@@ -268,3 +268,88 @@ func (s *SubscriptionService) GetActive(ctx context.Context, userID uuid.UUID) (
 func (s *SubscriptionService) ListExpiring(ctx context.Context, before time.Time) ([]*domain.Subscription, error) {
 	return s.subs.ListExpiring(ctx, before)
 }
+
+// grantPlanID is the synthetic plan ID stored on admin-granted subscriptions.
+// Matches the value CreateFromPromo uses — both are "free time, not from a
+// paid plan" rows, so they share the marker.
+const grantPlanID = "promo"
+
+// Grant creates a free subscription for a user as a one-off admin action.
+// Why a separate method from CreateFromPromo:
+//   - CreateFromPromo takes a *domain.PromoCode and stores code.Code as the
+//     payment_ref. There is no real PromoCode here, and synthesising a fake
+//     one would tightly couple admin tooling to the promo-redemption shape.
+//   - Grant intentionally does NOT fire the milestone callback. Admin grants
+//     are not "paid" — exempting them from the referral conversion path is
+//     the right policy and matches CreateFromPromo's behaviour.
+//
+// payment_ref is set to "admin:grant:<reason>" so operators can grep through
+// the audit log and find every grant they issued, with the reason inline.
+// Provisioning runs post-commit, mirroring CreateFromPromo. Validation of
+// days/reason produces ErrGrantInvalid so the admin handler can map it to 422.
+func (s *SubscriptionService) Grant(
+	ctx context.Context,
+	userID uuid.UUID,
+	days int,
+	reason string,
+) (*domain.Subscription, error) {
+	if days <= 0 {
+		return nil, fmt.Errorf("billing: grant: %w: days must be > 0", domain.ErrGrantInvalid)
+	}
+	if reason == "" {
+		return nil, fmt.Errorf("billing: grant: %w: reason must not be empty", domain.ErrGrantInvalid)
+	}
+
+	now := time.Now().UTC()
+	sub := &domain.Subscription{
+		UserID:          userID,
+		Status:          domain.SubscriptionStatusActive,
+		PlanID:          grantPlanID,
+		StartsAt:        now,
+		EndsAt:          now.AddDate(0, 0, days),
+		PaymentProvider: domain.PaymentProviderPromo,
+		PaymentRef:      "admin:grant:" + reason,
+	}
+
+	if err := s.transactor.WithTx(ctx, func(txCtx context.Context) error {
+		return s.subs.Create(txCtx, sub)
+	}); err != nil {
+		return nil, fmt.Errorf("billing: create grant subscription: %w", err)
+	}
+
+	if _, err := s.provisioning.ProvisionUser(ctx, userID, sub.EndsAt); err != nil {
+		// Mirror CreateFromPromo: row is committed, provisioning failed; the
+		// recovery worker will retry. Return the row + a wrapped error so the
+		// admin handler can map ErrNoActiveNode to 503.
+		return sub, fmt.Errorf("billing: provision after grant: %w", err)
+	}
+	return sub, nil
+}
+
+// Cancel transitions the user's active subscription to cancelled and
+// deprovisions them. Idempotent: if the user has no active subscription, we
+// return nil — the caller (admin user-delete handler) does not need to
+// distinguish "already cancelled" from "never had a sub".
+//
+// Cancel is the named admin entry point so the admin handler does not call
+// subRepo.UpdateStatus directly — that would bypass the optimistic-lock
+// contract and the deprovision side effect, both of which Expire and Cancel
+// share.
+func (s *SubscriptionService) Cancel(ctx context.Context, userID uuid.UUID) error {
+	sub, err := s.subs.GetActiveByUserID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("billing: cancel: lookup active sub: %w", err)
+	}
+	if err := s.subs.UpdateStatus(ctx, sub.ID, domain.SubscriptionStatusCancelled, sub.Version); err != nil {
+		return fmt.Errorf("billing: cancel subscription: %w", err)
+	}
+	if err := s.provisioning.DeprovisionUser(ctx, userID); err != nil {
+		// Same best-effort policy as Expire — DB-side state is now correct;
+		// reconciliation will catch a panel-side miss on the next sweep.
+		s.logger.Warn().Err(err).Msg("deprovision after cancel")
+	}
+	return nil
+}

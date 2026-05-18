@@ -19,6 +19,7 @@ import (
 	"github.com/antongavrilov88/vpn-service/internal/billing"
 	"github.com/antongavrilov88/vpn-service/internal/bot"
 	"github.com/antongavrilov88/vpn-service/internal/identity"
+	"github.com/antongavrilov88/vpn-service/internal/metrics"
 	"github.com/antongavrilov88/vpn-service/internal/promotions"
 	"github.com/antongavrilov88/vpn-service/internal/store"
 	"github.com/antongavrilov88/vpn-service/internal/transport"
@@ -79,8 +80,11 @@ func main() {
 	// instance only by happenstance of the cmd/* binaries being separate
 	// processes, NOT through any cross-binary state.
 	eventRepo := store.NewPaymentEventRepository(pool)
-	stripeSvc := billing.NewStripeService(cfg.Stripe, cfg.Admin.BotUsername, subs, eventRepo, transactor, zl)
-	btcpaySvc := billing.NewBTCPayService(cfg.BTCPay, cfg.Admin.BTCPayWebhookSecret, cfg.Admin.BotUsername, subs, eventRepo, transactor, zl)
+	// nil webhook counter: the bot binary never calls HandleWebhook (that
+	// lives in cmd/admin), so the counter on these instances would never
+	// increment anyway. Passing nil makes that intent explicit.
+	stripeSvc := billing.NewStripeService(cfg.Stripe, cfg.Admin.BotUsername, subs, eventRepo, transactor, nil, zl)
+	btcpaySvc := billing.NewBTCPayService(cfg.BTCPay, cfg.Admin.BTCPayWebhookSecret, cfg.Admin.BotUsername, subs, eventRepo, transactor, nil, zl)
 
 	// Bot wiring: state store, handlers, telebot setup. The bot rate-limit
 	// reaches into the same Redis client; the state store namespaces under
@@ -88,7 +92,12 @@ func main() {
 	stateStore := bot.NewStateStore(redisClient)
 	handlers := bot.NewHandlers(users, subs, promos, referrals, provisioning, stripeSvc, btcpaySvc, stateStore, zl)
 
-	botSvc, err := bot.New(cfg.Telegram, users, handlers, redisClient, zl)
+	// Bot metrics live alongside the bot binary; cmd/admin serves /metrics
+	// for the shared registry, but each process owns its own collectors
+	// (workers run in cmd/worker, bot lives here). Cross-process
+	// aggregation is a Future Step concern.
+	m := metrics.New()
+	botSvc, err := bot.New(cfg.Telegram, users, handlers, redisClient, m, zl)
 	if err != nil {
 		log.Fatal(err, "construct bot")
 	}
