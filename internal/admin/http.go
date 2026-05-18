@@ -5,14 +5,15 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 )
 
 // maxBodyBytes caps inbound payload size. Both Stripe and BTCPay deliveries
 // stay well under 64KiB; the limit defends against a hostile/buggy client
-// streaming indefinitely. io.LimitReader silently truncates rather than
-// rejecting — the load-bearing rejection is signature verification failing
-// on the truncated bytes (which surfaces as ErrWebhookSignature → 400).
+// streaming indefinitely. http.MaxBytesReader is used (NOT io.LimitReader)
+// so oversize payloads surface as a *http.MaxBytesError → 413, instead of
+// being silently truncated into a confusing ErrWebhookSignature.
 const maxBodyBytes = 65536
 
 // Stripe and BTCPay each define their own signature header name.
@@ -44,4 +45,18 @@ func writeFieldError(w http.ResponseWriter, msg, field string) {
 		"error": msg,
 		"field": field,
 	})
+}
+
+// writeJSONBodyError translates a readJSONBody error into the right HTTP
+// status: 413 for a *http.MaxBytesError (oversize payload), 400 otherwise.
+// Centralised so every JSON-accepting admin handler reports limit overruns
+// honestly instead of as a generic "invalid json body". Callers must return
+// immediately after invoking this.
+func writeJSONBodyError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload too large")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid json body")
 }

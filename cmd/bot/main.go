@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os/signal"
 	"syscall"
 
@@ -100,6 +101,19 @@ func main() {
 	botSvc, err := bot.New(cfg.Telegram, users, handlers, redisClient, m, zl)
 	if err != nil {
 		log.Fatal(err, "construct bot")
+	}
+
+	// Two-source-of-truth bot-username drift check (AGENTS.md Step 6 hazard).
+	// cfg.Admin.BotUsername feeds Stripe/BTCPay checkout return URLs; the
+	// live Me.Username feeds referral share links. If they disagree the
+	// payment flow points users at a stale t.me/<old> — fail fast at deploy
+	// time rather than at the first /buy. Both values are guaranteed
+	// non-empty by env-required + telebot's startup getMe.
+	if live := botSvc.Username(); live != cfg.Admin.BotUsername {
+		log.Fatal(
+			fmt.Errorf("TELEGRAM_BOT_USERNAME=%q but Telegram reports %q", cfg.Admin.BotUsername, live),
+			"bot username drift — fix .env or rename the bot in BotFather",
+		)
 	}
 
 	go botSvc.Start()

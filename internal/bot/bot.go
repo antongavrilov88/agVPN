@@ -159,3 +159,17 @@ func (b *Bot) Start() { b.tbot.Start() }
 
 // Stop ends the poller and returns; callers should defer Stop after Start.
 func (b *Bot) Stop() { b.tbot.Stop() }
+
+// Username returns the @-handle Telegram resolved at startup via getMe.
+// cmd/bot/main.go compares this to cfg.Admin.BotUsername to detect drift:
+// the env var feeds Stripe/BTCPay return URLs and admin-side redirects,
+// while the live username feeds referral share links built off
+// c.Bot().Me.Username. A rename in BotFather without updating the env
+// silently mints broken payment-return URLs — the drift check fails fast
+// so an operator notices at deploy time, not at a customer's first /buy.
+func (b *Bot) Username() string {
+	if b.tbot == nil || b.tbot.Me == nil {
+		return ""
+	}
+	return b.tbot.Me.Username
+}
