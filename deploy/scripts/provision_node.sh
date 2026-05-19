@@ -8,30 +8,41 @@
 # from deploy/{xray,marzban,caddy,fake-site}/ for cloud-init standalone use
 # — keep in sync with those source-of-truth files.
 #
-# Rendered by Terraform's templatefile() before cloud-init runs it. All five
+# Rendered by Terraform's templatefile() before cloud-init runs it. All six
 # placeholders below are substituted at template time, NOT at script runtime:
-#   NODE_DOMAIN     — public hostname pointing at this Droplet
-#   SECRET_PATH     — high-entropy slug for XHTTP inbound (32+ chars)
-#   PANEL_PATH      — high-entropy slug for Marzban panel (32+ chars)
-#   MARZBAN_USER    — initial Marzban admin username
-#   MARZBAN_PASS    — initial Marzban admin password (rotate post-deploy)
+#   NODE_DOMAIN         — public hostname pointing at this Droplet
+#   SECRET_PATH         — high-entropy slug for XHTTP inbound (32+ chars)
+#   PANEL_PATH          — high-entropy slug for Marzban panel (32+ chars)
+#   MARZBAN_USER        — initial Marzban admin username
+#   MARZBAN_PASS        — initial Marzban admin password (rotate post-deploy)
+#   CADDY_ACME_STAGING  — "true" or "false" literal (Terraform substitutes
+#                         the bool). Controls whether the rendered Caddyfile
+#                         prepends an acme_ca staging override. Default in
+#                         Terraform is true — staging issues unlimited
+#                         untrusted certs so iterative deploys can't burn
+#                         Let's Encrypt's prod rate limit.
 # A missing variable causes `terraform plan` to fail — no runtime guard
-# needed (and a bash `${VAR:?}` guard would in fact break templatefile()'s
-# expression parser, since :? is not valid Terraform syntax).
+# needed (and a bash `$${VAR:?}` guard would in fact break templatefile()'s
+# expression parser, since :? is not valid Terraform syntax). Note: the
+# $${...} escaping in this comment block is what templatefile() needs to
+# emit a literal $${...} — without it, Terraform reads these references
+# as interpolation expressions and either substitutes (for real
+# placeholders like NODE_DOMAIN) or errors out (for non-existent ones
+# like VAR or `...`).
 #
 # HEREDOC CONVENTION — load-bearing, do not "normalize" the quoting:
 #   <<EOF      — substitution ENABLED. Use when the body contains a
-#                ${NODE_DOMAIN} / ${SECRET_PATH} / ${PANEL_PATH} /
-#                ${MARZBAN_USER} / ${MARZBAN_PASS} placeholder that
+#                $${NODE_DOMAIN} / $${SECRET_PATH} / $${PANEL_PATH} /
+#                $${MARZBAN_USER} / $${MARZBAN_PASS} placeholder that
 #                Terraform must render into a literal value.
 #   <<'EOF'    — substitution DISABLED. Use for byte-for-byte literal
 #                content (HTML, robots.txt, docker-compose.yml, limits.conf,
 #                sysctl.conf). These bodies must survive into the rendered
 #                file unchanged; quoting prevents Terraform from looking
-#                for ${...} patterns there.
+#                for $${...} patterns there.
 # Both styles are processed by Terraform identically — the quoting only
 # matters to bash. Misquoting an <<EOF body that needs substitution will
-# emit a Caddyfile with literal ${NODE_DOMAIN} strings; misquoting an
+# emit a Caddyfile with literal $${NODE_DOMAIN} strings; misquoting an
 # <<'EOF' body that has $ characters in it can produce silent corruption.
 #
 # Idempotent: safe to re-run. Logs to /var/log/vpn-provision.log.
@@ -176,7 +187,23 @@ EOF
 ### 6. Caddyfile — heredoc with shell expansion fills NODE_DOMAIN / SECRET_PATH / PANEL_PATH.
 # Caddy placeholders {host}, {uri}, {remote_host} survive (no leading $).
 mkdir -p /etc/caddy /var/log/caddy
-cat > /etc/caddy/Caddyfile <<EOF
+
+# Terraform substitutes the literal "true" or "false" here at template
+# time; bash compares as a string. Caddy global config must precede any
+# site block, so the staging acme_ca override is written FIRST (cat >)
+# and the site definitions are appended below (cat >>).
+CADDY_ACME_STAGING="${CADDY_ACME_STAGING}"
+if [ "$CADDY_ACME_STAGING" = "true" ]; then
+    cat > /etc/caddy/Caddyfile <<'STAGING_BLOCK'
+{
+    acme_ca https://acme-staging-v02.api.letsencrypt.org/directory
+}
+STAGING_BLOCK
+else
+    : > /etc/caddy/Caddyfile
+fi
+
+cat >> /etc/caddy/Caddyfile <<EOF
 ${NODE_DOMAIN} {
 
     handle /${SECRET_PATH}/* {

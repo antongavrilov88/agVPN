@@ -1,0 +1,36 @@
+# Copy to terraform.tfvars (gitignored) and fill in real values.
+# Anything marked SENSITIVE below ends up in Terraform state — protect
+# the .tfstate file and the DO Spaces bucket accordingly.
+
+# --- DO account ---
+do_token = "dop_v1_REPLACE_ME"                     # SENSITIVE — DO API token, droplets+domains+firewalls+ssh_keys+monitoring scope
+admin_ip = "203.0.113.1/32"                        # Your public IP in CIDR form. Get from `curl ifconfig.me`.
+
+# --- SSH ---
+ssh_public_key = "ssh-ed25519 AAAA... your@host"   # Output of `cat ~/.ssh/id_ed25519.pub`
+
+# --- Droplet placement ---
+region    = "fra1"                                 # DO region slug
+node_size = "s-1vcpu-1gb"                          # Smallest size that runs Marzban+X-Ray comfortably
+
+# --- DNS ---
+root_domain = "example.com"                        # Root domain already added to DO DNS with NS records pointing at DO
+node_domain = "node1.vpn.example.com"              # Must end with .${root_domain} (validation enforced)
+
+# --- Secrets baked into the node ---
+# Generate via:
+#   uuidgen | tr -d '-' | head -c 32
+# Store both in a password manager IMMEDIATELY — recovering them from state requires decrypting the .tfstate.
+secret_path  = "REPLACE_ME_32_URLSAFE_CHARS"       # SENSITIVE — XHTTP inbound slug
+panel_path   = "REPLACE_ME_32_URLSAFE_CHARS"       # SENSITIVE — Marzban panel slug
+marzban_user = "admin"                             # SENSITIVE-ish — initial Marzban admin user
+marzban_pass = "REPLACE_ME"                        # SENSITIVE — initial Marzban admin password (rotate via panel post-deploy)
+
+# --- Alerts ---
+alert_email = "ops@example.com"                    # DO uptime alert recipient
+
+# --- Let's Encrypt CA ---
+# Keep TRUE for the first deploy. Iterative droplet replaces against
+# the prod CA can exhaust the 5-certs/registered-domain/week rate
+# limit. Flip to false only after a green staging run.
+caddy_acme_staging = true
