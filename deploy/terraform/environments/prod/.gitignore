@@ -1,0 +1,17 @@
+# Never commit a tfvars file — credentials leak.
+*.tfvars
+*.tfvars.json
+
+# Local Terraform working directory and lockfile.
+.terraform/
+.terraform.lock.hcl
+
+# State and state backups, even though state lives in DO Spaces — any
+# local copy here is a copy of credentials too.
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+
+# Plan files may contain sensitive variable values.
+*.tfplan

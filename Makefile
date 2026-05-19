@@ -8,8 +8,10 @@ BIN_DIR        := ./bin
 MIGRATIONS_DIR := ./migrations
 COMPOSE_FILE   := deploy/docker-compose.yml
 COMPOSE        := docker compose -f $(COMPOSE_FILE)
+TF_DIR         := deploy/terraform/environments/prod
 
-.PHONY: help dev stop migrate-up migrate-down migrate-create test lint build tidy
+.PHONY: help dev stop migrate-up migrate-down migrate-create test lint build tidy \
+        tf-init tf-plan tf-apply tf-replace-node node-logs verify-transport
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z_-]+:.*##/ {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -46,3 +48,47 @@ build: ## Build all service binaries into ./bin
 
 tidy: ## Tidy go.mod / go.sum
 	go mod tidy
+
+# --- Terraform / deploy targets (Step 8B) ---
+#
+# All tf-* recipes read AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY from
+# the ambient shell env (used by the s3 backend to talk to DO Spaces).
+# Export them ONCE in your shell — do NOT pass them as make vars; that
+# would put credentials into `ps` for any local user.
+#
+# `tf-destroy` is deliberately absent. To destroy prod, run
+#   cd $(TF_DIR) && terraform destroy -var-file=terraform.tfvars
+# directly. Typo-protection through inconvenience.
+
+tf-init: ## Initialize Terraform (DO Spaces backend)
+	cd $(TF_DIR) && terraform init
+
+tf-plan: ## Show the planned changes for prod
+	cd $(TF_DIR) && terraform plan -var-file=terraform.tfvars
+
+tf-apply: ## Apply the prod plan
+	cd $(TF_DIR) && terraform apply -var-file=terraform.tfvars
+
+tf-replace-node: ## Force Droplet replacement (after provision_node.sh or template change)
+	cd $(TF_DIR) && terraform apply -replace='module.vpn_node.digitalocean_droplet.node' -var-file=terraform.tfvars
+
+node-logs: ## Tail cloud-init log on the node. Usage: make node-logs NODE_IP=...
+	@test -n "$(NODE_IP)" || (echo "Usage: make node-logs NODE_IP=<droplet-ip>"; exit 1)
+	ssh root@$(NODE_IP) "tail -f /var/log/vpn-provision.log"
+
+# Automated TRANSPORT_VERIFY.md steps 1-3. Steps 4-8 require node SSH.
+# Step 3 accepts ONLY 200 or 400 (X-Ray responding). 404 is a Caddy
+# routing failure per docs/TRANSPORT_VERIFY.md §3, NOT a pass.
+verify-transport: ## Check fake site / robots / XHTTP path. Usage: make verify-transport NODE_DOMAIN=... SECRET_PATH=...
+	@test -n "$(NODE_DOMAIN)" || (echo "Usage: make verify-transport NODE_DOMAIN=<fqdn> SECRET_PATH=<slug>"; exit 1)
+	@test -n "$(SECRET_PATH)" || (echo "Usage: make verify-transport NODE_DOMAIN=<fqdn> SECRET_PATH=<slug>"; exit 1)
+	@echo "=== Step 1: HTTPS fake site ===" && \
+	  STATUS=$$(curl -sk -o /dev/null -w "%{http_code}" https://$(NODE_DOMAIN)/) && \
+	  { [ "$$STATUS" = "200" ] && echo "PASS ($$STATUS)"; } || { echo "FAIL ($$STATUS)"; exit 1; }
+	@echo "=== Step 2: robots.txt ===" && \
+	  STATUS=$$(curl -sk -o /dev/null -w "%{http_code}" https://$(NODE_DOMAIN)/robots.txt) && \
+	  { [ "$$STATUS" = "200" ] && echo "PASS ($$STATUS)"; } || { echo "FAIL ($$STATUS)"; exit 1; }
+	@echo "=== Step 3: XHTTP inbound through Caddy ===" && \
+	  STATUS=$$(curl -sk -o /dev/null -w "%{http_code}" https://$(NODE_DOMAIN)/$(SECRET_PATH)/) && \
+	  { { [ "$$STATUS" = "200" ] || [ "$$STATUS" = "400" ]; } && echo "PASS ($$STATUS)"; } || { echo "FAIL ($$STATUS) — expected 200 or 400, anything else (notably 404) means Caddy routing did not match"; exit 1; }
+	@echo "Steps 4-8 require SSH to node — see docs/TRANSPORT_VERIFY.md"
