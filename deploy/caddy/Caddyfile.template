@@ -1,0 +1,57 @@
+${NODE_DOMAIN} {
+
+    # Route 1: XHTTP VPN traffic — secret path known only to clients.
+    # X-Ray listens on 127.0.0.1:10001 with security:none; Caddy terminates TLS.
+    handle /${SECRET_PATH}/* {
+        reverse_proxy 127.0.0.1:10001 {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            # XHTTP is a streaming protocol; Caddy must not buffer responses.
+            # flush_interval -1 forces immediate flush on every write. Without
+            # this the client hangs waiting for the first body byte.
+            flush_interval -1
+        }
+    }
+
+    # Route 2: Marzban admin panel — hidden at per-node secret path.
+    # DigitalOcean firewall further restricts to admin IPs in production.
+    handle /${PANEL_PATH}/* {
+        reverse_proxy 127.0.0.1:8000 {
+            header_up Host {host}
+        }
+    }
+
+    # Route 3: Everything else — fake static site, the cover story.
+    handle {
+        root * /var/www/fake-site
+        file_server
+        header {
+            Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+            X-Content-Type-Options "nosniff"
+            X-Frame-Options "DENY"
+            Referrer-Policy "no-referrer"
+            -Server
+        }
+        encode gzip
+    }
+
+    tls {
+        protocols tls1.2 tls1.3
+    }
+
+    log {
+        output file /var/log/caddy/access.log {
+            roll_size 50mb
+            roll_keep 5
+        }
+        format json
+        # Do not log the secret path — it identifies VPN clients.
+        except /${SECRET_PATH}
+    }
+}
+
+# Force HTTPS.
+http://${NODE_DOMAIN} {
+    redir https://{host}{uri} permanent
+}
