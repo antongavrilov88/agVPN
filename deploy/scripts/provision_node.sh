@@ -8,12 +8,31 @@
 # from deploy/{xray,marzban,caddy,fake-site}/ for cloud-init standalone use
 # — keep in sync with those source-of-truth files.
 #
-# Required env (injected by Terraform templatefile()):
+# Rendered by Terraform's templatefile() before cloud-init runs it. All five
+# placeholders below are substituted at template time, NOT at script runtime:
 #   NODE_DOMAIN     — public hostname pointing at this Droplet
 #   SECRET_PATH     — high-entropy slug for XHTTP inbound (32+ chars)
 #   PANEL_PATH      — high-entropy slug for Marzban panel (32+ chars)
 #   MARZBAN_USER    — initial Marzban admin username
 #   MARZBAN_PASS    — initial Marzban admin password (rotate post-deploy)
+# A missing variable causes `terraform plan` to fail — no runtime guard
+# needed (and a bash `${VAR:?}` guard would in fact break templatefile()'s
+# expression parser, since :? is not valid Terraform syntax).
+#
+# HEREDOC CONVENTION — load-bearing, do not "normalize" the quoting:
+#   <<EOF      — substitution ENABLED. Use when the body contains a
+#                ${NODE_DOMAIN} / ${SECRET_PATH} / ${PANEL_PATH} /
+#                ${MARZBAN_USER} / ${MARZBAN_PASS} placeholder that
+#                Terraform must render into a literal value.
+#   <<'EOF'    — substitution DISABLED. Use for byte-for-byte literal
+#                content (HTML, robots.txt, docker-compose.yml, limits.conf,
+#                sysctl.conf). These bodies must survive into the rendered
+#                file unchanged; quoting prevents Terraform from looking
+#                for ${...} patterns there.
+# Both styles are processed by Terraform identically — the quoting only
+# matters to bash. Misquoting an <<EOF body that needs substitution will
+# emit a Caddyfile with literal ${NODE_DOMAIN} strings; misquoting an
+# <<'EOF' body that has $ characters in it can produce silent corruption.
 #
 # Idempotent: safe to re-run. Logs to /var/log/vpn-provision.log.
 
@@ -23,15 +42,6 @@ LOG=/var/log/vpn-provision.log
 mkdir -p "$(dirname "$LOG")"
 exec >> "$LOG" 2>&1
 echo "=== provision_node.sh start $(date -u +%FT%TZ) ==="
-
-# Fail loudly if any required variable is unset (Terraform should always set
-# these, but a hand-run with `bash provision_node.sh` should not silently
-# emit a Caddyfile with empty placeholders).
-: "${NODE_DOMAIN:?NODE_DOMAIN must be set}"
-: "${SECRET_PATH:?SECRET_PATH must be set}"
-: "${PANEL_PATH:?PANEL_PATH must be set}"
-: "${MARZBAN_USER:?MARZBAN_USER must be set}"
-: "${MARZBAN_PASS:?MARZBAN_PASS must be set}"
 
 export DEBIAN_FRONTEND=noninteractive
 
