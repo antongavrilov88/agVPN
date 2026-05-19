@@ -279,6 +279,15 @@ When you add a new env var: update the struct, update `.env.example`, and add th
 - Bot handler metrics: per-route `withMetrics(name, h, m)` wrap at the `b.Handle(...)` registration site in `internal/bot/bot.go`. NOT a fourth middleware — telebot's dispatcher resolves handler identity after the middleware chain (see Step 7 design notes).
 - `deploy/docker-compose.yml` — added `prometheus` (2.51.0) and `grafana` (10.4.0); `deploy/prometheus.yml` ships the scrape config.
 
+**Step 8A — DONE.** Transport-plane configuration. Caddy-fronted Marzban + X-Ray on Ubuntu 24.04. No new Go feature work; one Go constant aligned to the inbound tag the node config now ships with.
+- `deploy/xray/xray_config.json.template` — VLESS over XHTTP inbound, listening on `127.0.0.1:10001` with `security: none`. Caddy terminates TLS in front; the inbound itself is plain HTTP.
+- `deploy/marzban/marzban.env.template` — Uvicorn bound to loopback, `XRAY_SUBSCRIPTION_URL_PREFIX=https://${NODE_DOMAIN}` (without this, subscription links Marzban hands back are unreachable), `DASHBOARD_PATH=/${PANEL_PATH}` (panel hidden from default `/dashboard/`), `DOCS=false`.
+- `deploy/caddy/Caddyfile.template` — three handlers: `/${SECRET_PATH}/*` reverse-proxies to X-Ray with `flush_interval -1` (XHTTP is streaming, buffering breaks it), `/${PANEL_PATH}/*` reverse-proxies to Marzban, default handler serves the fake site. Access log excludes the secret path. HTTP→HTTPS redirect.
+- `deploy/fake-site/index.html` + `robots.txt` — plausible tech-consulting cover site (pure HTML + inline CSS, no JS, no external deps). `robots.txt` disallows indexing so the cover site never shows up in search.
+- `deploy/scripts/provision_node.sh` — single-file cloud-init provisioner; idempotent; embeds Caddyfile / X-Ray config / Marzban env / fake-site as heredocs so no second-stage upload is needed. Installs Docker + Caddy from official repos, brings up Marzban via docker compose, hardens SSH.
+- `docs/TRANSPORT_VERIFY.md` — 8-step verification runbook. Step 8 (actual VPN client connecting through the node) is the only real proof; steps 1–7 are necessary but not sufficient.
+- `internal/transport/marzban_types.go` — `marzbanInboundVLESS` constant changed from `"VLESS TCP REALITY"` to `"VLESS_XHTTP_INBOUND"` to match the inbound tag the node ships with. Test pin in `marzban_client_test.go` updated.
+
 **Step 7 — Key design notes (preserve these going forward):**
 - **`internal/admin` is the fourth coordinating tier.** Domain packages (`identity`, `billing`, `promotions`) still don't import each other directly; the admin package composes services and repos to drive operator endpoints. If you find yourself adding a cross-domain import inside `internal/<domain>/`, the right answer is almost always to route through `internal/admin/`, `bot`, `worker`, or `transport`.
 - **Unified router pattern.** `internal/webhook` is deleted; webhooks + admin + health + metrics all live behind one `http.ServeMux` in `internal/admin/router.go`. Auth split is route-pattern-driven (`/admin/*` requires `RequireAPIKey`; everything else is public, with webhooks self-authenticating via payload signature). Don't add an unauthenticated `/admin/*` route by mistake — every admin row in `NewRouter` goes through `adminMW`.
@@ -296,10 +305,20 @@ When you add a new env var: update the struct, update `.env.example`, and add th
 - **New node defaults: `IsActive=false, HealthStatus=Healthy`.** A successful `PingNode` before `Create` proves the URL is reachable; defaulting to inactive forces the operator to explicitly `PUT /admin/nodes/{id}/active` after they've confirmed the panel is otherwise sane. Avoids "Ping succeeded but the panel is misconfigured" from poisoning the active fleet.
 - **`/metrics` is unauthenticated by design.** Prometheus in-cluster scrapers can't carry a Bearer token. Restrict at the network layer (compose network, firewall, k8s NetworkPolicy) — never at the application layer.
 
+**Step 8A — Key design notes (preserve these going forward):**
+- **Caddy terminates TLS; X-Ray runs with `security: none` on loopback.** The two TLS stacks are NOT interchangeable. The "Marzban + XHTTP standalone" examples in upstream docs use X-Ray's own TLS on `0.0.0.0:443` — that pattern fights Caddy. Our pattern is Caddy at 443 with Let's Encrypt; X-Ray plain HTTP on `127.0.0.1:10001`. Don't paste an upstream `security: tls` block in by accident.
+- **`flush_interval -1` in the Caddy `reverse_proxy` block is non-negotiable.** XHTTP is a streaming transport — the client reads bytes as the server writes them. Without `flush_interval -1` Caddy buffers responses; the client blocks waiting for the first byte and the connection hangs. There is no error message; tests just time out.
+- **`XRAY_SUBSCRIPTION_URL_PREFIX` must be set to the public Caddy domain.** Marzban embeds this prefix into every subscription URL it issues to users. If it defaults to the bind host (`127.0.0.1`), users get an unreachable link and every onboarding flow silently fails. Verification step 6 catches this — the returned `subscription_url` must start with `https://${NODE_DOMAIN}/`.
+- **Panel is at `/${PANEL_PATH}/`, never `/dashboard/`.** The default `/dashboard/` path is trivially scannable and a strong fingerprint for "this is a Marzban node." `DASHBOARD_PATH=/${PANEL_PATH}` in the Marzban env, with `${PANEL_PATH}` a high-entropy slug, hides the panel behind a per-node secret. Caddy also routes only `/${PANEL_PATH}/*` to Marzban — any other panel path returns the fake site.
+- **Inbound tag is the cross-tier contract.** `marzbanInboundVLESS` in `internal/transport/marzban_types.go` MUST match the `"tag"` field of the inbound in `deploy/xray/xray_config.json.template` (currently `VLESS_XHTTP_INBOUND`). A mismatch surfaces as `Inbound not found` on every user-create attempt — and not at startup, because the bot never enumerates the node's inbounds proactively.
+- **`provision_node.sh` is the source of truth for what runs on the node.** The template files under `deploy/{xray,marzban,caddy,fake-site}/` are human-readable references that the script duplicates as heredocs for cloud-init standalone use. Keep them in sync — `provision_node.sh` is what Terraform will actually invoke; the template files are for code review and runbook reference.
+- **Verification step 8 is the only real proof.** A green response from every API health endpoint plus a successful subscription URL fetch still doesn't prove traffic flows end-to-end. Only an actual client connecting through the tunnel and observing a node-IP egress (verification step 8 in `docs/TRANSPORT_VERIFY.md`) confirms the transport plane is operational. Always run step 8 before marking a node production-ready.
+
 **Not yet built** (likely the order of upcoming steps):
-1. Per-node Marzban credentials — today the entire fleet shares one username/password.
-2. Operator UI (web) on top of the admin API.
-3. Distributed tracing (OpenTelemetry, exported alongside metrics).
+1. **Step 8B — Terraform IaC + first real deploy.** Provision a DigitalOcean Droplet, DNS automation, run `provision_node.sh` via cloud-init, walk the `TRANSPORT_VERIFY.md` checklist against the live node. Surfaces real-world issues (Let's Encrypt rate limits, X-Ray version drift, DNS propagation timing) that template-only design can't.
+2. Per-node Marzban credentials — today the entire fleet shares one username/password.
+3. Operator UI (web) on top of the admin API.
+4. Distributed tracing (OpenTelemetry, exported alongside metrics).
 
 When picking up a new task, read this file plus the relevant `internal/<bounded-context>/doc.go`, then look at the latest migration to understand the current schema state.
 

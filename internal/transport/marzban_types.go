@@ -13,12 +13,13 @@ const (
 	marzbanStatusDisabled = "disabled"
 )
 
-// Default protocol wiring for newly-provisioned accounts. These names match
-// the inbound tag configured in the Marzban panel; if the operator renames
-// inbounds in their config, this constant must follow.
+// Default protocol wiring for newly-provisioned accounts. The inbound tag
+// must match the "tag" field in deploy/xray/xray_config.json.template that
+// provision_node.sh renders on the node — if the operator renames the
+// inbound, this constant must follow (Step 8A documents the contract).
 const (
 	marzbanProxyVLESS   = "vless"
-	marzbanInboundVLESS = "VLESS TCP REALITY"
+	marzbanInboundVLESS = "VLESS_XHTTP_INBOUND"
 )
 
 // marzbanTokenResponse decodes the OAuth2 password-flow response from
@@ -79,8 +80,9 @@ type marzbanErrorResponse struct {
 }
 
 // defaultCreateBody constructs the create-user payload with our standard
-// protocol wiring (VLESS Reality). Keeping this builder here means callers
-// never spell out the proxy/inbound vocabulary themselves.
+// protocol wiring (VLESS over XHTTP, Caddy-fronted; see Step 8A). Keeping
+// this builder here means callers never spell out the proxy/inbound
+// vocabulary themselves.
 func defaultCreateBody(username string, expire, dataLimit int64) marzbanUserCreateRequest {
 	return marzbanUserCreateRequest{
 		Username: username,

@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Meridian Software Group — Data &amp; Cloud Engineering</title>
+    <meta name="description" content="Meridian Software Group helps mid-market companies modernize data platforms, migrate legacy workloads to the cloud, and run production analytics at scale.">
+    <style>
+        *, *::before, *::after { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            color: #1f2937;
+            background: #ffffff;
+            line-height: 1.55;
+        }
+        a { color: #1d4ed8; text-decoration: none; }
+        a:hover { text-decoration: underline; }
+        header {
+            border-bottom: 1px solid #e5e7eb;
+            background: #ffffff;
+        }
+        .container {
+            max-width: 1080px;
+            margin: 0 auto;
+            padding: 0 24px;
+        }
+        nav {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 18px 0;
+        }
+        .brand {
+            font-weight: 700;
+            font-size: 1.15rem;
+            color: #111827;
+            letter-spacing: -0.01em;
+        }
+        nav ul {
+            list-style: none;
+            display: flex;
+            gap: 28px;
+            margin: 0;
+            padding: 0;
+            font-size: 0.95rem;
+        }
+        .hero {
+            padding: 96px 0 72px;
+            text-align: left;
+        }
+        .hero h1 {
+            margin: 0 0 16px;
+            font-size: 2.5rem;
+            line-height: 1.15;
+            letter-spacing: -0.02em;
+            color: #0f172a;
+            max-width: 720px;
+        }
+        .hero p {
+            margin: 0 0 28px;
+            font-size: 1.125rem;
+            color: #4b5563;
+            max-width: 640px;
+        }
+        .cta {
+            display: inline-block;
+            padding: 12px 22px;
+            background: #1d4ed8;
+            color: #ffffff;
+            border-radius: 6px;
+            font-weight: 600;
+            font-size: 0.95rem;
+        }
+        .cta:hover { background: #1e40af; text-decoration: none; }
+        .services {
+            padding: 64px 0;
+            background: #f9fafb;
+            border-top: 1px solid #e5e7eb;
+            border-bottom: 1px solid #e5e7eb;
+        }
+        .services h2 {
+            margin: 0 0 12px;
+            font-size: 1.5rem;
+            color: #0f172a;
+        }
+        .services .lede {
+            margin: 0 0 40px;
+            color: #4b5563;
+            max-width: 640px;
+        }
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 28px;
+        }
+        .card {
+            background: #ffffff;
+            border: 1px solid #e5e7eb;
+            border-radius: 8px;
+            padding: 24px;
+        }
+        .card h3 {
+            margin: 0 0 10px;
+            font-size: 1.1rem;
+            color: #111827;
+        }
+        .card p {
+            margin: 0;
+            color: #4b5563;
+            font-size: 0.95rem;
+        }
+        .about {
+            padding: 72px 0;
+        }
+        .about h2 {
+            margin: 0 0 16px;
+            font-size: 1.5rem;
+            color: #0f172a;
+        }
+        .about p {
+            color: #4b5563;
+            max-width: 720px;
+        }
+        footer {
+            border-top: 1px solid #e5e7eb;
+            background: #ffffff;
+            padding: 32px 0;
+            font-size: 0.9rem;
+            color: #6b7280;
+        }
+        footer .row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+        @media (max-width: 720px) {
+            .hero { padding: 56px 0 40px; }
+            .hero h1 { font-size: 1.9rem; }
+            .grid { grid-template-columns: 1fr; }
+            nav ul { gap: 18px; font-size: 0.9rem; }
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <div class="container">
+            <nav>
+                <div class="brand">Meridian Software Group</div>
+                <ul>
+                    <li><a href="#">Home</a></li>
+                    <li><a href="#services">Services</a></li>
+                    <li><a href="#about">About</a></li>
+                    <li><a href="#contact">Contact</a></li>
+                </ul>
+            </nav>
+        </div>
+    </header>
+
+    <main>
+        <section class="hero">
+            <div class="container">
+                <h1>Modern data platforms, delivered without the rewrite.</h1>
+                <p>We help mid-market engineering teams migrate legacy analytics workloads to managed cloud platforms — incrementally, with zero downtime, and without surrendering operational ownership.</p>
+                <a class="cta" href="#contact">Schedule a discovery call</a>
+            </div>
+        </section>
+
+        <section class="services" id="services">
+            <div class="container">
+                <h2>What we do</h2>
+                <p class="lede">Three focused practices. We take projects we can finish.</p>
+                <div class="grid">
+                    <div class="card">
+                        <h3>Data engineering</h3>
+                        <p>Production-grade pipelines on Snowflake, BigQuery, and Postgres. Schema evolution, backfills, and CDC patterns that hold up under real load.</p>
+                    </div>
+                    <div class="card">
+                        <h3>Cloud architecture</h3>
+                        <p>Pragmatic migrations to AWS and GCP. We design the target topology, run the cutover, and hand back operational runbooks your team can own.</p>
+                    </div>
+                    <div class="card">
+                        <h3>Managed analytics</h3>
+                        <p>Embedded analytics engineering for teams that need dbt, dashboards, and reporting without standing up a permanent data org.</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="about" id="about">
+            <div class="container">
+                <h2>About Meridian</h2>
+                <p>Meridian is a small consultancy of senior engineers who came up in production data and platform teams. We work in fixed-scope engagements with named senior staff — no offshore staffing pyramids, no junior consultants billing senior rates. Most of our work comes by referral from previous clients.</p>
+            </div>
+        </section>
+    </main>
+
+    <footer id="contact">
+        <div class="container">
+            <div class="row">
+                <div>&copy; Meridian Software Group. All rights reserved.</div>
+                <div>hello@meridian-software.example &middot; <a href="#">Privacy</a></div>
+            </div>
+        </div>
+    </footer>
+</body>
+</html>

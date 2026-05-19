@@ -207,7 +207,7 @@ func TestCreateUser_Success(t *testing.T) {
 		t.Errorf("create calls: got %d, want 1", fake.CreateCalls)
 	}
 
-	// The request body should carry our canonical VLESS Reality wiring.
+	// The request body should carry our canonical VLESS-over-XHTTP wiring.
 	var sent marzbanUserCreateRequest
 	if err := json.Unmarshal(fake.LastCreateBody, &sent); err != nil {
 		t.Fatalf("decode sent create body: %v", err)
@@ -215,8 +215,8 @@ func TestCreateUser_Success(t *testing.T) {
 	if _, ok := sent.Proxies["vless"]; !ok {
 		t.Error("create body missing vless proxy")
 	}
-	if !bytes.Contains(fake.LastCreateBody, []byte("VLESS TCP REALITY")) {
-		t.Error("create body missing the VLESS Reality inbound name")
+	if !bytes.Contains(fake.LastCreateBody, []byte("VLESS_XHTTP_INBOUND")) {
+		t.Error("create body missing the VLESS_XHTTP_INBOUND tag")
 	}
 }
 
